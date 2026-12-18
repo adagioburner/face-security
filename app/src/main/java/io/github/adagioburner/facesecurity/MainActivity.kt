@@ -276,7 +276,7 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onTest: () -> Unit) {
                 Text("Lock when earphones disconnect", style = MaterialTheme.typography.titleSmall)
                 Text(
                     "If Bluetooth earphones drop while the phone is unlocked, for example because someone walked off with it, lock right away. " +
-                        "Switching them off yourself will lock too.",
+                        "Switching them off yourself will lock too, except on trusted Wi-Fi.",
                     style = MaterialTheme.typography.bodySmall,
                 )
             }

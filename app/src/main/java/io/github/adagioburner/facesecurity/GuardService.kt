@@ -83,7 +83,10 @@ class GuardService : LifecycleService() {
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
         earphones = EarphoneWatch(this) { name ->
-            if (prefs.lockOnEarphonesLost && isUnlockedAndOn()) lock("$name disconnected")
+            // Also paused on trusted Wi-Fi, where taking earphones off is normal.
+            if (prefs.lockOnEarphonesLost && isUnlockedAndOn() && !TrustedWifi.onTrusted(this)) {
+                lock("$name disconnected")
+            }
         }.also { it.start() }
         Stats.update { it.copy(running = true) }
         Stats.log("Protection on")
