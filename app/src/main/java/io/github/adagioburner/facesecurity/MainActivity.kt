@@ -238,7 +238,7 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onTest: () -> Unit) {
                     Text("Protection", style = MaterialTheme.typography.titleMedium)
                     Text(
                         when {
-                            stats.running && stats.paused -> "On, paused on trusted Wi-Fi"
+                            stats.running && stats.phase.isNotEmpty() -> "On: ${stats.phase}"
                             stats.running -> "On"
                             armed -> "Starting…"
                             else -> "Off"

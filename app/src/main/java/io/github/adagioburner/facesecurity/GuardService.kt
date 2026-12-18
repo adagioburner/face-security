@@ -19,6 +19,9 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
@@ -99,7 +102,7 @@ class GuardService : LifecycleService() {
             worker.execute { engine.close() }
             worker.shutdown()
         }
-        Stats.update { it.copy(running = false, paused = false) }
+        Stats.update { it.copy(running = false, paused = false, phase = "") }
         Stats.log("Protection off")
         super.onDestroy()
     }
@@ -119,7 +122,10 @@ class GuardService : LifecycleService() {
                 // Locked or screen off: reset and wait until someone unlocks.
                 misses = 0
                 delayMs = prefs.intervalSec * 1000L
-                while (!isUnlockedAndOn()) wake.receive()
+                phase("waiting for unlock")
+                // Wake on screen events, but also re-check every few seconds in case a
+                // broadcast doesn't arrive (some phones don't send them reliably).
+                while (!isUnlockedAndOn()) withTimeoutOrNull(POLL_MS) { wake.receive() }
                 continue
             }
             val n = prefs.intervalSec * 1000L
@@ -135,11 +141,13 @@ class GuardService : LifecycleService() {
             if (trusted) {
                 misses = 0
                 delayMs = n
+                phase("paused on trusted Wi-Fi")
                 // Re-check the network every interval, or right away when settings change.
                 withTimeoutOrNull(n) { wake.receive() }
                 continue
             }
 
+            phase("next check at " + clock.format(Date(System.currentTimeMillis() + delayMs)))
             // Sleep, but wake early if the screen turns off or settings change.
             val event = withTimeoutOrNull(delayMs) { wake.receive() }
             if (event != null) {
@@ -149,7 +157,9 @@ class GuardService : LifecycleService() {
             if (!isUnlockedAndOn()) continue
             if (TrustedWifi.onTrusted(this)) continue
 
-            when (val o = check()) {
+            phase("checking")
+            val outcome = withTimeoutOrNull(CHECK_TIMEOUT_MS) { check() } ?: Outcome.Skipped("check took too long")
+            when (val o = outcome) {
                 is Outcome.Match -> {
                     misses = 0
                     delayMs = if (delayMs < n) n else minOf((delayMs * 1.5).toLong(), 2 * n)
@@ -180,6 +190,10 @@ class GuardService : LifecycleService() {
             }
         }
     }
+
+    private val clock = SimpleDateFormat("HH:mm:ss", Locale.US)
+
+    private fun phase(p: String) = Stats.update { it.copy(phase = p) }
 
     private fun lock(why: String) {
         Stats.update { it.copy(locks = it.locks + 1) }
@@ -250,6 +264,8 @@ class GuardService : LifecycleService() {
         private val wake = Channel<String>(Channel.CONFLATED)
         private const val EVENT_SETTINGS = "settings"
         private const val RESUME_CHECK_MS = 3000L
+        private const val POLL_MS = 5000L
+        private const val CHECK_TIMEOUT_MS = 15000L
 
         /** Tell a running service that settings (like trusted Wi-Fi) changed. */
         fun settingsChanged() {
