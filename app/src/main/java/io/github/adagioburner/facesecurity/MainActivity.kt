@@ -270,6 +270,20 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onTest: () -> Unit) {
             style = MaterialTheme.typography.bodySmall,
         )
 
+        OutlinedButton(onClick = {
+            Notifications.createChannels(context)
+            context.startActivity(
+                Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                    .putExtra(Settings.EXTRA_CHANNEL_ID, Notifications.CHANNEL_SERVICE)
+            )
+        }) { Text("Hide the running notification") }
+        Text(
+            "Opens the setting for the \"Running\" notification; switch it off. Protection keeps working. " +
+                "Keep \"Needs attention\" on so you see the reminder after a restart.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+
         var earphones by remember(key) { mutableStateOf(prefs.lockOnEarphonesLost) }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
