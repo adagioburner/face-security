@@ -95,7 +95,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class Screen { Home, Enroll, Test }
+private enum class Screen { Home, Enroll, AddAngle, Test }
 
 @Composable
 private fun App(resumeTick: Int) {
@@ -104,12 +104,18 @@ private fun App(resumeTick: Int) {
     var tick by remember { mutableIntStateOf(0) }
 
     when (screen) {
-        Screen.Enroll -> {
+        Screen.Enroll, Screen.AddAngle -> {
+            val adding = screen == Screen.AddAngle
             BackHandler { screen = Screen.Home }
             CameraScreen(
                 mode = CameraMode.Enroll,
+                adding = adding,
                 onFinished = { samples ->
-                    if (samples != null) FaceStore(context).save(samples)
+                    if (samples != null) {
+                        val store = FaceStore(context)
+                        // Adding keeps earlier angles; the newest samples win if over the cap.
+                        store.save(if (adding) (store.load() + samples).takeLast(FaceStore.MAX_SAMPLES) else samples)
+                    }
                     tick++
                     screen = Screen.Home
                     if (Prefs(context).armed && MainActivity.isReady(context)) GuardService.start(context)
@@ -132,7 +138,12 @@ private fun App(resumeTick: Int) {
                 screen = s
             }
             if (!ready) SetupScreen(key, onEnroll = { openCamera(Screen.Enroll) })
-            else HomeScreen(key, onEnroll = { openCamera(Screen.Enroll) }, onTest = { openCamera(Screen.Test) })
+            else HomeScreen(
+                key,
+                onEnroll = { openCamera(Screen.Enroll) },
+                onAddAngle = { openCamera(Screen.AddAngle) },
+                onTest = { openCamera(Screen.Test) },
+            )
         }
     }
 }
@@ -221,7 +232,7 @@ private fun SetupScreen(key: Int, onEnroll: () -> Unit) {
 }
 
 @Composable
-private fun HomeScreen(key: Int, onEnroll: () -> Unit, onTest: () -> Unit) {
+private fun HomeScreen(key: Int, onEnroll: () -> Unit, onAddAngle: () -> Unit, onTest: () -> Unit) {
     val context = LocalContext.current
     val prefs = remember { Prefs(context) }
     val stats by Stats.state.collectAsState()
@@ -314,10 +325,18 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onTest: () -> Unit) {
 
         TrustedWifiSection(key)
 
+        val samples = remember(key) { FaceStore(context).load().size }
+        Text("Your face", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "$samples samples registered. Recognition works best at the angles you registered, so add one for each " +
+                "way you hold or place the phone, such as upright in your hand and lying flat on a desk.",
+            style = MaterialTheme.typography.bodySmall,
+        )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = onAddAngle) { Text("Add another angle") }
             OutlinedButton(onClick = onTest) { Text("Test recognition") }
-            OutlinedButton(onClick = onEnroll) { Text("Re-register face") }
         }
+        OutlinedButton(onClick = onEnroll) { Text("Start over: re-register face") }
 
         Text("Activity", style = MaterialTheme.typography.titleMedium)
         Text(

@@ -57,7 +57,7 @@ private const val SAMPLE_GAP_MS = 900L
  * Test: shows how closely the face in view matches the registered one.
  */
 @Composable
-fun CameraScreen(mode: CameraMode, onFinished: (List<FloatArray>?) -> Unit) {
+fun CameraScreen(mode: CameraMode, adding: Boolean = false, onFinished: (List<FloatArray>?) -> Unit) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
@@ -159,7 +159,11 @@ fun CameraScreen(mode: CameraMode, onFinished: (List<FloatArray>?) -> Unit) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(
-            if (mode == CameraMode.Enroll) "Register your face" else "Test recognition",
+            when {
+                mode == CameraMode.Test -> "Test recognition"
+                adding -> "Add another angle"
+                else -> "Register your face"
+            },
             style = MaterialTheme.typography.headlineSmall,
         )
         Text(status, style = MaterialTheme.typography.titleMedium)
@@ -171,7 +175,9 @@ fun CameraScreen(mode: CameraMode, onFinished: (List<FloatArray>?) -> Unit) {
                 modifier = Modifier.fillMaxWidth(),
             )
             Text(
-                "Hold the phone as you normally do, in good light. Glasses are fine if you usually wear them.",
+                if (adding) "Hold or place the phone the way you want it to recognize you, for example lying flat on your desk. " +
+                    "These samples are added to the ones you already have."
+                else "Hold the phone as you normally do, in good light. Glasses are fine if you usually wear them.",
                 style = MaterialTheme.typography.bodySmall,
             )
         }

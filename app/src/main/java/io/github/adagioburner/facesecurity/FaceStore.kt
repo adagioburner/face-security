@@ -35,6 +35,11 @@ class FaceStore(context: Context) {
         }
     }
 
+    companion object {
+        /** Upper limit on stored samples (6 per registration, so 8 angles). */
+        const val MAX_SAMPLES = 48
+    }
+
     fun clear() {
         file.delete()
     }
