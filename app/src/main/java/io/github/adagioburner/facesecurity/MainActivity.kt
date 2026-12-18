@@ -228,7 +228,6 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onTest: () -> Unit) {
     var armed by remember(key) { mutableStateOf(prefs.armed) }
     var interval by remember(key) { mutableIntStateOf(prefs.intervalSec) }
     var misses by remember(key) { mutableIntStateOf(prefs.missesToLock) }
-    var noFace by remember(key) { mutableIntStateOf(prefs.noFaceToLock) }
     var threshold by remember(key) { mutableStateOf(prefs.threshold) }
 
     Page {
@@ -264,13 +263,10 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onTest: () -> Unit) {
             "Lock after unrecognized face", "$misses time" + if (misses == 1) "" else "s", misses.toFloat(), 1f..5f, steps = 3,
         ) { misses = it.roundToInt(); prefs.missesToLock = misses }
         SettingSlider(
-            "Lock when no face is seen", if (noFace == 0) "Never" else "after $noFace checks", noFace.toFloat(), 0f..10f, steps = 9,
-        ) { noFace = it.roundToInt(); prefs.noFaceToLock = noFace }
-        SettingSlider(
             "Match strictness", "%.2f".format(threshold), threshold, 0.25f..0.75f, steps = 9,
         ) { threshold = (it * 20).roundToInt() / 20f; prefs.threshold = threshold }
         Text(
-            "Higher is stricter. Use \"Test recognition\" to see your scores; set this a bit below your usual score.",
+            "Higher is stricter. Use \"Test recognition\" to see your scores, including in dim light, and set this a bit below the lowest one you see. A face too dark to judge is skipped, not counted.",
             style = MaterialTheme.typography.bodySmall,
         )
 

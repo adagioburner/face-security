@@ -66,7 +66,11 @@ class FaceEngine(context: Context) : Closeable {
             return FaceResult.NoFace("face turned away")
         }
         val aligned = align(frame, face)
-        return FaceResult.Found(embed(aligned))
+        val px = IntArray(SIZE * SIZE)
+        aligned.getPixels(px, 0, SIZE, 0, 0, SIZE, SIZE)
+        val brightness = meanLuma(px)
+        if (brightness < MIN_BRIGHTNESS) return FaceResult.NoFace("too dark")
+        return FaceResult.Found(embed(px, brightness))
     }
 
     private fun align(frame: Bitmap, face: Face): Bitmap {
@@ -99,13 +103,19 @@ class FaceEngine(context: Context) : Closeable {
         }
     }
 
-    private fun embed(face: Bitmap): FloatArray {
-        val px = IntArray(SIZE * SIZE)
-        face.getPixels(px, 0, SIZE, 0, 0, SIZE, SIZE)
+    private fun meanLuma(px: IntArray): Float {
+        var sum = 0L
+        for (c in px) sum += (299 * ((c shr 16) and 0xFF) + 587 * ((c shr 8) and 0xFF) + 114 * (c and 0xFF)) / 1000
+        return sum.toFloat() / px.size
+    }
+
+    private fun embed(px: IntArray, brightness: Float): FloatArray {
+        // Brighten dim faces toward a normal exposure so low light scores closer to good light.
+        val gain = (TARGET_BRIGHTNESS / brightness).coerceIn(1f, MAX_GAIN)
         input.rewind()
         // NCHW, RGB in [0, 1]
         for (shift in intArrayOf(16, 8, 0)) {
-            for (c in px) input.putFloat(((c shr shift) and 0xFF) / 255f)
+            for (c in px) input.putFloat((((c shr shift) and 0xFF) * gain / 255f).coerceAtMost(1f))
         }
         input.rewind()
         // The model compares two images; we pass the same one twice and use row 0.
@@ -125,6 +135,9 @@ class FaceEngine(context: Context) : Closeable {
         const val MIN_FACE_PX = 60
         const val MAX_YAW = 35f
         const val MAX_PITCH = 30f
+        const val MIN_BRIGHTNESS = 20f // mean luma 0-255; darker faces can't be judged
+        const val TARGET_BRIGHTNESS = 115f
+        const val MAX_GAIN = 4f
 
         /** Standard ArcFace 5-point layout for a 112x112 crop. */
         val TEMPLATE = listOf(

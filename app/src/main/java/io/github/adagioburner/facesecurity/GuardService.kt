@@ -103,13 +103,11 @@ class GuardService : LifecycleService() {
 
     private suspend fun guardLoop() {
         var misses = 0
-        var noFaces = 0
         var delayMs = prefs.intervalSec * 1000L
         while (true) {
             if (!isUnlockedAndOn()) {
                 // Locked or screen off: reset and wait until someone unlocks.
                 misses = 0
-                noFaces = 0
                 delayMs = prefs.intervalSec * 1000L
                 while (!isUnlockedAndOn()) wake.receive()
                 continue
@@ -123,14 +121,12 @@ class GuardService : LifecycleService() {
             when (val o = check()) {
                 is Outcome.Match -> {
                     misses = 0
-                    noFaces = 0
                     delayMs = if (delayMs < n) n else minOf((delayMs * 1.5).toLong(), 2 * n)
                     Stats.update { it.copy(matches = it.matches + 1, lastScore = o.score) }
                     Stats.log("You (score %.2f)".format(o.score))
                 }
                 is Outcome.Mismatch -> {
                     misses++
-                    noFaces = 0
                     Stats.update { it.copy(misses = it.misses + 1, lastScore = o.score) }
                     Stats.log("Not you (score %.2f), %d/%d".format(o.score, misses, prefs.missesToLock))
                     if (misses >= prefs.missesToLock) {
@@ -140,14 +136,9 @@ class GuardService : LifecycleService() {
                     delayMs = prefs.retrySec * 1000L
                 }
                 is Outcome.NoFace -> {
-                    noFaces++
+                    // Looking away, too dark, phone on a table: not a reason to lock.
                     Stats.update { it.copy(noFace = it.noFace + 1) }
-                    val k = prefs.noFaceToLock
-                    Stats.log(if (k > 0) "No face (${o.reason}), $noFaces/$k" else "No face (${o.reason})")
-                    if (k in 1..noFaces) {
-                        lock("no face seen")
-                        noFaces = 0
-                    }
+                    Stats.log("No face (${o.reason})")
                     delayMs = n
                 }
                 is Outcome.Skipped -> {

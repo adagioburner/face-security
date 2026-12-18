@@ -20,8 +20,8 @@ won't expect.
   then closes it. Checks only happen while the screen is on and unlocked.
 - **Timing:** after a match it waits N, growing up to 2×N while you keep matching. After an
   unknown face it re-checks in 5 seconds, so M misses lock quickly.
-- **No face in view** (looking away, phone on a table) doesn't count as a miss. You can
-  optionally lock after K checks in a row with no face.
+- **No face in view** (looking away, phone on a table, too dark to judge) doesn't count
+  as a miss. Dim faces are brightened before matching so low light scores closer to normal.
 - **Locking:** the app is a device admin with a single policy, "lock the screen", and calls
   `DevicePolicyManager.lockNow()`. After that lock, Android usually asks for your PIN or
   password rather than face or fingerprint. A device admin app also can't be uninstalled
@@ -33,7 +33,6 @@ won't expect.
 |---|---|
 | Check every (N) | 30 s |
 | Lock after unrecognized face (M) | 2 |
-| Lock when no face is seen (K) | Never |
 | Match strictness | 0.45 |
 
 Use **Test recognition** in the app to see your own scores, then set strictness a bit below them.
