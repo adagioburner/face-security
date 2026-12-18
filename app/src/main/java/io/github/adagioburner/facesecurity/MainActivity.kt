@@ -361,8 +361,10 @@ private fun TrustedWifiSection(key: Int) {
 
     Text("Trusted Wi-Fi", style = MaterialTheme.typography.titleMedium)
     Text(
-        "Checks pause while you're connected to these networks. Android only shows apps the Wi-Fi name " +
-            "if they have precise location permission and Location is on. The app has no internet access, so it can't send it anywhere.",
+        "Optional. Checks pause while you're connected to these networks. Android only shows apps the Wi-Fi name " +
+            "if they have precise location permission and Location is on, so it's asked for when you tap the button. " +
+            "The app has no internet access, so it can't send your location anywhere." +
+            if (trusted.isNotEmpty() && !TrustedWifi.hasPermission(context)) "\n\nLocation permission is off, so the pause isn't active." else "",
         style = MaterialTheme.typography.bodySmall,
     )
     trusted.forEach { ssid ->
