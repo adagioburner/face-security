@@ -54,10 +54,12 @@ class GuardService : LifecycleService() {
         super.onCreate()
         Notifications.createChannels(this)
         try {
-            ServiceCompat.startForeground(
-                this, Notifications.ID_SERVICE, Notifications.service(this),
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA,
-            )
+            // Add the location type only when it's needed (trusted Wi-Fi) and allowed,
+            // so Android lets the service read the Wi-Fi name.
+            val useLocation = TrustedWifi.list(this).isNotEmpty() && TrustedWifi.hasPermission(this)
+            val type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or
+                (if (useLocation) ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0)
+            ServiceCompat.startForeground(this, Notifications.ID_SERVICE, Notifications.service(this), type)
         } catch (e: Exception) {
             // Started from the background on Android 14+: not allowed to use the camera.
             Stats.log("Could not start: ${e.javaClass.simpleName}. Open the app to turn on.")
@@ -103,6 +105,7 @@ class GuardService : LifecycleService() {
 
     private suspend fun guardLoop() {
         var misses = 0
+        var pausedOnWifi = false
         var delayMs = prefs.intervalSec * 1000L
         while (true) {
             if (!isUnlockedAndOn()) {
@@ -118,6 +121,16 @@ class GuardService : LifecycleService() {
             if (!isUnlockedAndOn()) continue
 
             val n = prefs.intervalSec * 1000L
+            val trusted = TrustedWifi.onTrusted(this)
+            if (trusted != pausedOnWifi) {
+                pausedOnWifi = trusted
+                Stats.log(if (trusted) "Paused: on trusted Wi-Fi" else "Resumed: left trusted Wi-Fi")
+            }
+            if (trusted) {
+                misses = 0
+                delayMs = n
+                continue
+            }
             when (val o = check()) {
                 is Outcome.Match -> {
                     misses = 0
@@ -221,6 +234,14 @@ class GuardService : LifecycleService() {
         /** Call only while the app is on screen. */
         fun start(context: Context) {
             ContextCompat.startForegroundService(context, Intent(context, GuardService::class.java))
+        }
+
+        /** Restart so the service picks up a changed type (e.g. location for trusted Wi-Fi). Call while on screen. */
+        fun restart(context: Context) {
+            if (Stats.state.value.running) {
+                stop(context)
+                start(context)
+            }
         }
 
         fun stop(context: Context) {

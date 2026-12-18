@@ -270,6 +270,8 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onTest: () -> Unit) {
             style = MaterialTheme.typography.bodySmall,
         )
 
+        TrustedWifiSection(key)
+
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = onTest) { Text("Test recognition") }
             OutlinedButton(onClick = onEnroll) { Text("Re-register face") }
@@ -329,4 +331,51 @@ private fun SettingSlider(
         }
         Slider(value = current, onValueChange = onChange, valueRange = range, steps = steps)
     }
+}
+
+@Composable
+private fun TrustedWifiSection(key: Int) {
+    val context = LocalContext.current
+    var tick by remember { mutableIntStateOf(0) }
+    val trusted = remember(key, tick) { TrustedWifi.list(context).sorted() }
+    val current = remember(key, tick) { TrustedWifi.currentSsid(context) }
+    var message by remember { mutableStateOf<String?>(null) }
+
+    fun trustCurrent() {
+        val ssid = TrustedWifi.currentSsid(context)
+        if (ssid == null) {
+            message = "Couldn't read the Wi-Fi name. Make sure you're on Wi-Fi and Location is turned on."
+        } else {
+            val first = TrustedWifi.list(context).isEmpty()
+            TrustedWifi.add(context, ssid)
+            message = null
+            if (first) GuardService.restart(context)
+        }
+        tick++
+    }
+
+    val askLocation = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
+        if (result[Manifest.permission.ACCESS_FINE_LOCATION] == true) trustCurrent()
+        else message = "Precise location is needed only to read the Wi-Fi name. Without it, this can't work."
+    }
+
+    Text("Trusted Wi-Fi", style = MaterialTheme.typography.titleMedium)
+    Text(
+        "Checks pause while you're connected to these networks. Android only shows apps the Wi-Fi name " +
+            "if they have precise location permission and Location is on. The app has no internet access, so it can't send it anywhere.",
+        style = MaterialTheme.typography.bodySmall,
+    )
+    trusted.forEach { ssid ->
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(ssid + if (ssid == current) "  (connected)" else "", Modifier.weight(1f))
+            OutlinedButton(onClick = { TrustedWifi.remove(context, ssid); tick++ }) { Text("Remove") }
+        }
+    }
+    if (current == null || current !in trusted) {
+        OutlinedButton(onClick = {
+            if (TrustedWifi.hasPermission(context)) trustCurrent()
+            else askLocation.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+        }) { Text(if (current != null) "Trust \"$current\"" else "Trust current Wi-Fi") }
+    }
+    message?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
 }
