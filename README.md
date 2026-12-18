@@ -1,0 +1,59 @@
+# Face Security
+
+An Android app that adds a layer of protection if your phone is taken while it's unlocked.
+While the screen is on and unlocked, it takes a quick look through the front camera every
+N seconds. If it sees someone else's face M times in a row, it locks the screen.
+
+It doesn't replace your lock screen or any other security; it just adds a check a thief
+won't expect.
+
+## How it works
+
+- **Your face:** Android doesn't let apps use the face enrolled for unlocking, so the app
+  registers its own copy during setup (6 quick samples). It stores numbers describing your
+  face (embeddings), not photos, in the app's private storage.
+- **Matching:** ML Kit finds the face and five landmarks, the face is aligned to 112×112,
+  and [MobileFaceNet](https://huggingface.co/qualcomm/MobileFaceNet) (TFLite, Apache-2.0)
+  turns it into a 128-number embedding. A face counts as yours when its cosine similarity
+  to any registered sample is at or above the strictness setting.
+- **Checks:** a foreground service opens the front camera at 640×480 for about 2 seconds,
+  then closes it. Checks only happen while the screen is on and unlocked.
+- **Timing:** after a match it waits N, growing up to 2×N while you keep matching. After an
+  unknown face it re-checks in 5 seconds, so M misses lock quickly.
+- **No face in view** (looking away, phone on a table) doesn't count as a miss. You can
+  optionally lock after K checks in a row with no face.
+- **Locking:** an accessibility service calls `GLOBAL_ACTION_LOCK_SCREEN` (Android 9+).
+  It reads no screen content.
+
+## Defaults
+
+| Setting | Default |
+|---|---|
+| Check every (N) | 30 s |
+| Lock after unrecognized face (M) | 2 |
+| Lock when no face is seen (K) | Never |
+| Match strictness | 0.45 |
+
+Use **Test recognition** in the app to see your own scores, then set strictness a bit below them.
+
+## Limits you should know about
+
+- **Green camera dot.** Android 12+ shows a privacy dot whenever the camera is used. Apps
+  can't hide it.
+- **Notification.** A foreground service must show a notification. It's set to the lowest
+  importance and titled "System service", but it's there in the shade.
+- **After a reboot** Android doesn't allow a camera service to start in the background
+  (Android 14+), so the app posts a "Tap to turn protection back on" notification. Opening
+  the app also re-arms it.
+- **Someone who knows it's there** can force-stop the app or turn off its accessibility
+  service from Settings.
+
+## Building
+
+Open the project in Android Studio and run it, or `./gradlew assembleDebug`.
+Every push builds a debug APK in GitHub Actions; download it from the run's artifacts.
+
+### Installing a sideloaded build
+
+Android 13+ greys out the accessibility switch for apps installed outside the Play Store.
+Open **App info → ⋮ → Allow restricted settings**, then turn the service on.
