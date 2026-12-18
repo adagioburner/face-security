@@ -25,6 +25,27 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - name: Build debug APK
         run: ./gradlew --no-daemon assembleDebug lintDebug
+      - name: Build signed release APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::warning::Signing secrets are not set; skipping the signed release build."
+            exit 0
+          fi
+          export SIGNING_STORE_FILE="$RUNNER_TEMP/release.jks"
+          echo "$KEYSTORE_BASE64" | base64 -d > "$SIGNING_STORE_FILE"
+          ./gradlew --no-daemon assembleRelease
+          rm -f "$SIGNING_STORE_FILE"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: face-security-release-apk
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -37,11 +37,10 @@ object Notifications {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
-    /** Deliberately bland, so it doesn't advertise what it does. */
     fun service(context: Context): Notification =
         NotificationCompat.Builder(context, CHANNEL_SERVICE)
-            .setSmallIcon(android.R.drawable.ic_menu_info_details)
-            .setContentTitle("System service")
+            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setContentTitle("Face Security is active")
             .setContentIntent(openApp(context, rearm = false))
             .setOngoing(true)
             .setSilent(true)

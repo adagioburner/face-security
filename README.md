@@ -41,7 +41,7 @@ Use **Test recognition** in the app to see your own scores, then set strictness 
 - **Green camera dot.** Android 12+ shows a privacy dot whenever the camera is used. Apps
   can't hide it.
 - **Notification.** A foreground service must show a notification. It's set to the lowest
-  importance and titled "System service", but it's there in the shade.
+  importance ("Face Security is active"), but it's there in the shade.
 - **After a reboot** Android doesn't allow a camera service to start in the background
   (Android 14+), so the app posts a "Tap to turn protection back on" notification. Opening
   the app also re-arms it.
