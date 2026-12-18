@@ -22,10 +22,6 @@ won't expect.
   unknown face it re-checks in 5 seconds, so M misses lock quickly.
 - **No face in view** (looking away, phone on a table, too dark to judge) doesn't count
   as a miss. Dim faces are brightened before matching so low light scores closer to normal.
-- **Trusted Wi-Fi:** checks pause on networks you mark as trusted. Android hides Wi-Fi names
-  from apps without location permission, so the app recognizes a network by its router
-  address, DNS servers, search domain and public IPv6 prefix instead. With IPv6 that's
-  unique to your connection; without it, the match is looser.
 - **Locking:** the app is a device admin with a single policy, "lock the screen", and calls
   `DevicePolicyManager.lockNow()`. After that lock, Android usually asks for your PIN or
   password rather than face or fingerprint. A device admin app also can't be uninstalled
