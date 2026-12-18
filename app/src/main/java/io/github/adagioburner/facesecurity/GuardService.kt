@@ -116,11 +116,13 @@ class GuardService : LifecycleService() {
     private suspend fun guardLoop() {
         var misses = 0
         var pausedOnWifi = false
+        var prevLight: Float? = null // brightness at the previous check, while continuously unlocked
         var delayMs = prefs.intervalSec * 1000L
         while (true) {
             if (!isUnlockedAndOn()) {
                 // Locked or screen off: reset and wait until someone unlocks.
                 misses = 0
+                prevLight = null
                 delayMs = prefs.intervalSec * 1000L
                 phase("waiting for unlock")
                 // Wake on screen events, but don't rely on them: on some phones they don't
@@ -146,6 +148,7 @@ class GuardService : LifecycleService() {
             }
             if (trusted) {
                 misses = 0
+                prevLight = null
                 delayMs = n
                 phase("paused on trusted Wi-Fi")
                 // Re-check the network every interval, or right away when settings change.
@@ -165,17 +168,32 @@ class GuardService : LifecycleService() {
 
             phase("checking")
             val outcome = withTimeoutOrNull(CHECK_TIMEOUT_MS) { check() } ?: Outcome.Skipped("check took too long")
+            // Sudden darkness: normal light at the previous check, near-dark now, the screen
+            // stayed unlocked in between, and the face wasn't confirmed. Lock right away.
+            if (outcome !is Outcome.Skipped) {
+                val before = prevLight
+                val now = lastLight
+                prevLight = now
+                if (prefs.lockOnSuddenDark && outcome !is Outcome.Match && suddenDark(before, now)) {
+                    Stats.update { it.copy(noFace = it.noFace + if (outcome is Outcome.NoFace) 1 else 0) }
+                    Stats.log("Sudden darkness (light %.0f → %.0f), face not confirmed".format(before, now))
+                    lock("sudden darkness")
+                    misses = 0
+                    delayMs = n
+                    continue
+                }
+            }
             when (val o = outcome) {
                 is Outcome.Match -> {
                     misses = 0
                     delayMs = if (delayMs < n) n else minOf((delayMs * 1.5).toLong(), 2 * n)
                     Stats.update { it.copy(matches = it.matches + 1, lastScore = o.score) }
-                    Stats.log("You (score %.2f)".format(o.score))
+                    Stats.log("You (score %.2f, light %.0f)".format(o.score, lastLight ?: -1f))
                 }
                 is Outcome.Mismatch -> {
                     misses++
                     Stats.update { it.copy(misses = it.misses + 1, lastScore = o.score) }
-                    Stats.log("Not you (score %.2f), %d/%d".format(o.score, misses, prefs.missesToLock))
+                    Stats.log("Not you (score %.2f, light %.0f), %d/%d".format(o.score, lastLight ?: -1f, misses, prefs.missesToLock))
                     if (misses >= prefs.missesToLock) {
                         lock("unrecognized face")
                         misses = 0
@@ -185,7 +203,7 @@ class GuardService : LifecycleService() {
                 is Outcome.NoFace -> {
                     // Looking away, too dark, phone on a table: not a reason to lock.
                     Stats.update { it.copy(noFace = it.noFace + 1) }
-                    Stats.log("No face (${o.reason})")
+                    Stats.log("No face (${o.reason}, light %.0f)".format(lastLight ?: -1f))
                     delayMs = n
                 }
                 is Outcome.Skipped -> {
@@ -198,6 +216,13 @@ class GuardService : LifecycleService() {
     }
 
     private val clock = SimpleDateFormat("HH:mm:ss", Locale.US)
+
+    /** Scene brightness (0-255) seen by the last check, or null if no frame was analyzed. */
+    private var lastLight: Float? = null
+
+    /** A drop from normal light to near darkness between two checks. */
+    private fun suddenDark(before: Float?, now: Float?): Boolean =
+        before != null && now != null && before >= LIGHT_NORMAL && now <= LIGHT_DARK && now * LIGHT_DROP_RATIO <= before
 
     private fun phase(p: String) = Stats.update { it.copy(phase = p) }
 
@@ -219,6 +244,7 @@ class GuardService : LifecycleService() {
         val result = CompletableDeferred<FaceResult?>()
         val lastNoFace = AtomicReference<FaceResult.NoFace?>(null)
         val frames = AtomicInteger(0)
+        val light = AtomicReference<Float?>(null)
         val analysis: ImageAnalysis = FrameSource.analysis()
         val start = SystemClock.elapsedRealtime()
         analysis.setAnalyzer(worker) { image ->
@@ -229,7 +255,9 @@ class GuardService : LifecycleService() {
             }
             frames.incrementAndGet()
             val r = try {
-                engine.analyze(FrameSource.toUprightBitmap(image))
+                val frame = FrameSource.toUprightBitmap(image)
+                light.set(FrameSource.brightness(frame))
+                engine.analyze(frame)
             } catch (e: Throwable) {
                 FaceResult.NoFace("error: ${e.javaClass.simpleName}: ${e.message}")
             }
@@ -262,6 +290,7 @@ class GuardService : LifecycleService() {
         analysis.clearAnalyzer()
         val ms = SystemClock.elapsedRealtime() - start
         Stats.update { it.copy(checks = it.checks + 1, cameraMs = it.cameraMs + ms) }
+        lastLight = light.get()
         return outcome
     }
 
@@ -271,6 +300,9 @@ class GuardService : LifecycleService() {
         private const val EVENT_SETTINGS = "settings"
         private const val RESUME_CHECK_MS = 3000L
         private const val POLL_MS = 5000L
+        private const val LIGHT_NORMAL = 50f // brightness considered normal light
+        private const val LIGHT_DARK = 25f // brightness considered dark
+        private const val LIGHT_DROP_RATIO = 2.5f // must be at least this many times darker
         private const val CHECK_TIMEOUT_MS = 15000L
 
         /** Tell a running service that settings (like trusted Wi-Fi) changed. */

@@ -298,6 +298,20 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onTest: () -> Unit) {
             Switch(checked = earphones, onCheckedChange = { earphones = it; prefs.lockOnEarphonesLost = it })
         }
 
+        var suddenDark by remember(key) { mutableStateOf(prefs.lockOnSuddenDark) }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Lock when it suddenly gets dark", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "If the light drops sharply between two checks while the phone stays unlocked, and your face " +
+                        "can't be confirmed, lock right away. This stops someone from hiding the camera in a dark place. " +
+                        "The log shows the light level at each check.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Switch(checked = suddenDark, onCheckedChange = { suddenDark = it; prefs.lockOnSuddenDark = it })
+        }
+
         TrustedWifiSection(key)
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

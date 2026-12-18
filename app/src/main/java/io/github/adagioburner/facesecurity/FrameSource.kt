@@ -36,6 +36,16 @@ object FrameSource {
         return provider
     }
 
+    /** Average brightness of the whole frame, 0 (black) to 255 (white). */
+    fun brightness(frame: Bitmap): Float {
+        val small = Bitmap.createScaledBitmap(frame, 32, 24, true)
+        val px = IntArray(32 * 24)
+        small.getPixels(px, 0, 32, 0, 0, 32, 24)
+        var sum = 0L
+        for (c in px) sum += (299 * ((c shr 16) and 0xFF) + 587 * ((c shr 8) and 0xFF) + 114 * (c and 0xFF)) / 1000
+        return sum.toFloat() / px.size
+    }
+
     /** Upright bitmap from a CameraX frame. Closes the frame. */
     fun toUprightBitmap(image: ImageProxy): Bitmap = image.use {
         val raw = it.toBitmap()

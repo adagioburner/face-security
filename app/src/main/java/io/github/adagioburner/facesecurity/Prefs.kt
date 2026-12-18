@@ -28,6 +28,11 @@ class Prefs(context: Context) {
         get() = sp.getBoolean("lock_on_earphones_lost", true)
         set(v) = sp.edit().putBoolean("lock_on_earphones_lost", v).apply()
 
+    /** Lock if the scene suddenly goes dark and your face can't be confirmed. */
+    var lockOnSuddenDark: Boolean
+        get() = sp.getBoolean("lock_on_sudden_dark", true)
+        set(v) = sp.edit().putBoolean("lock_on_sudden_dark", v).apply()
+
     /** Seconds before re-checking after an unrecognized face. */
     var retrySec: Int
         get() = sp.getInt("retry_sec", 5)

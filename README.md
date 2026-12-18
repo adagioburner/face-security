@@ -25,6 +25,10 @@ won't expect.
 - **Trusted Wi-Fi (optional):** checks pause on Wi-Fi networks you mark as trusted. Android
   only reveals the Wi-Fi name to apps with precise location permission, so the app asks for
   it when you tap "Trust". Without it, everything else works; there's just no pause.
+- **Sudden darkness:** if the scene was in normal light at one check and is nearly dark
+  at the next (at least 2.5× darker, below 25/255), the screen stayed unlocked in between,
+  and your face isn't confirmed, it locks immediately (on by default). The log shows the
+  light level at each check for tuning.
 - **Earphones:** if Bluetooth earphones disconnect while the phone is unlocked, it locks
   (on by default, can be switched off). Uses the audio device list, so no Bluetooth
   permission. A 2-second recheck ignores headsets briefly switching profiles for calls.
