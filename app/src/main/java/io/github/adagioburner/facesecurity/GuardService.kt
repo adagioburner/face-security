@@ -125,7 +125,15 @@ class GuardService : LifecycleService() {
                 phase("waiting for unlock")
                 // Wake on screen events, but also re-check every few seconds in case a
                 // broadcast doesn't arrive (some phones don't send them reliably).
-                while (!isUnlockedAndOn()) withTimeoutOrNull(POLL_MS) { wake.receive() }
+                // Poll only while the screen is on (lock screen showing); with the screen off it
+                // just sleeps until the screen-on broadcast, so it costs nothing.
+                while (!isUnlockedAndOn()) {
+                    if (getSystemService(PowerManager::class.java).isInteractive) {
+                        withTimeoutOrNull(POLL_MS) { wake.receive() }
+                    } else {
+                        wake.receive()
+                    }
+                }
                 continue
             }
             val n = prefs.intervalSec * 1000L
