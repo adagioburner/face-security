@@ -297,6 +297,23 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onTest: () -> Unit) {
             fontFamily = FontFamily.Monospace,
             fontSize = 11.sp,
         )
+
+        Spacer(Modifier.height(24.dp))
+        Text("Turn off and uninstall", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "Android won't uninstall an app that's an active device admin. This button turns protection off " +
+                "and gives up the lock permission, then opens App info where you can tap Uninstall.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        OutlinedButton(onClick = {
+            prefs.armed = false
+            armed = false
+            GuardService.stop(context)
+            LockAdmin.deactivate(context)
+            context.startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
+            )
+        }) { Text("Turn off and uninstall") }
     }
 }
 

@@ -27,6 +27,11 @@ class LockAdmin : DeviceAdminReceiver() {
             }
         }
 
+        /** Gives up device admin, so the app can be uninstalled normally. */
+        fun deactivate(context: Context) {
+            if (isEnabled(context)) dpm(context).removeActiveAdmin(component(context))
+        }
+
         /** The system screen with an "Activate" button. */
         fun activationIntent(context: Context): Intent =
             Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN)

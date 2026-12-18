@@ -35,6 +35,10 @@ android {
             isMinifyEnabled = false
             if (keystorePath != null) signingConfig = signingConfigs.getByName("release")
         }
+        debug {
+            // Sign debug builds with the same key when it's available, so any CI build installs over another.
+            if (keystorePath != null) signingConfig = signingConfigs.getByName("release")
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
