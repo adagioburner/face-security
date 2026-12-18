@@ -17,6 +17,11 @@ import kotlinx.coroutines.guava.await
 /** Shared CameraX setup for the front camera at low resolution, used by both enrollment and checks. */
 object FrameSource {
 
+    /** What the last bind did about zoom, shown on the Test screen. */
+    @Volatile
+    var zoomInfo: String = ""
+        private set
+
     fun analysis(): ImageAnalysis = ImageAnalysis.Builder()
         .setResolutionSelector(
             ResolutionSelector.Builder()
@@ -32,7 +37,12 @@ object FrameSource {
     suspend fun bind(context: Context, owner: LifecycleOwner, vararg useCases: UseCase): ProcessCameraProvider {
         val provider = ProcessCameraProvider.getInstance(context).await()
         provider.unbindAll()
-        provider.bindToLifecycle(owner, CameraSelector.DEFAULT_FRONT_CAMERA, *useCases)
+        val camera = provider.bindToLifecycle(owner, CameraSelector.DEFAULT_FRONT_CAMERA, *useCases)
+        // Zoom out as far as the camera allows, for a wider view (e.g. phone lying on a desk).
+        val minZoom = camera.cameraInfo.zoomState.value?.minZoomRatio ?: 1f
+        if (minZoom < 1f) camera.cameraControl.setZoomRatio(minZoom)
+        zoomInfo = if (minZoom < 1f) "Zoomed out to %.2fx (widest this camera allows)".format(minZoom)
+        else "This camera doesn't allow zooming out (minimum 1.0x)"
         return provider
     }
 

@@ -64,6 +64,7 @@ fun CameraScreen(mode: CameraMode, onFinished: (List<FloatArray>?) -> Unit) {
     val samples = remember { mutableStateListOf<FloatArray>() }
     var status by remember { mutableStateOf("Starting camera…") }
     var frameCount by remember { mutableIntStateOf(0) }
+    var zoomInfo by remember { mutableStateOf("") }
     val previewView = remember { PreviewView(context) }
     val enrolled = remember { if (mode == CameraMode.Test) FaceStore(context).load() else emptyList() }
     val threshold = remember { Prefs(context).threshold }
@@ -128,6 +129,7 @@ fun CameraScreen(mode: CameraMode, onFinished: (List<FloatArray>?) -> Unit) {
         scope.launch {
             try {
                 FrameSource.bind(context, lifecycleOwner, preview, analysis)
+                zoomInfo = FrameSource.zoomInfo
                 status = if (mode == CameraMode.Enroll) PROMPTS[0] else "Looking…"
             } catch (e: Throwable) {
                 status = "Camera error: ${e.javaClass.simpleName}: ${e.message}"
@@ -162,6 +164,7 @@ fun CameraScreen(mode: CameraMode, onFinished: (List<FloatArray>?) -> Unit) {
         )
         Text(status, style = MaterialTheme.typography.titleMedium)
         Text("Frames checked: $frameCount", style = MaterialTheme.typography.bodySmall)
+        if (zoomInfo.isNotEmpty()) Text(zoomInfo, style = MaterialTheme.typography.bodySmall)
         if (mode == CameraMode.Enroll) {
             LinearProgressIndicator(
                 progress = { samples.size / SAMPLES.toFloat() },
