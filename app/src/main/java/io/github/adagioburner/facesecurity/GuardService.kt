@@ -188,8 +188,8 @@ class GuardService : LifecycleService() {
             frames.incrementAndGet()
             val r = try {
                 engine.analyze(FrameSource.toUprightBitmap(image))
-            } catch (e: Exception) {
-                FaceResult.NoFace("error: ${e.javaClass.simpleName}")
+            } catch (e: Throwable) {
+                FaceResult.NoFace("error: ${e.javaClass.simpleName}: ${e.message}")
             }
             when {
                 r is FaceResult.Found -> result.complete(r)

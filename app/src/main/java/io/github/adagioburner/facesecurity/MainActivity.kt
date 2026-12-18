@@ -290,7 +290,10 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onTest: () -> Unit) {
         )
         OutlinedButton(onClick = { Stats.reset() }) { Text("Reset counters") }
         Text(
-            stats.log.joinToString("\n").ifEmpty { "No activity yet." },
+            stats.log.joinToString("\n").ifEmpty {
+                if (stats.running) "No checks yet. The first one happens $interval s after you unlock or turn protection on."
+                else "No activity yet. Turn Protection on to start checks."
+            },
             fontFamily = FontFamily.Monospace,
             fontSize = 11.sp,
         )

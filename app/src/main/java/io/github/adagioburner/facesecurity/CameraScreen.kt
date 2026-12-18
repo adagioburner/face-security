@@ -6,6 +6,7 @@ import android.os.SystemClock
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,6 +15,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -23,12 +26,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -63,6 +69,7 @@ fun CameraScreen(mode: CameraMode, onFinished: (List<FloatArray>?) -> Unit) {
     val scope = rememberCoroutineScope()
     val samples = remember { mutableStateListOf<FloatArray>() }
     var status by remember { mutableStateOf("Starting camera…") }
+    var frameCount by remember { mutableIntStateOf(0) }
     val previewView = remember { PreviewView(context) }
     val enrolled = remember { if (mode == CameraMode.Test) FaceStore(context).load() else emptyList() }
     val threshold = remember { Prefs(context).threshold }
@@ -73,6 +80,8 @@ fun CameraScreen(mode: CameraMode, onFinished: (List<FloatArray>?) -> Unit) {
         val engine = FaceEngine(context)
         val lastSample = AtomicLong(0)
         val taken = AtomicInteger(0)
+        val frames = AtomicInteger(0)
+        val lastLogged = AtomicLong(0)
         val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
         val analysis = FrameSource.analysis()
 
@@ -84,17 +93,19 @@ fun CameraScreen(mode: CameraMode, onFinished: (List<FloatArray>?) -> Unit) {
             }
             val r = try {
                 engine.analyze(FrameSource.toUprightBitmap(image))
-            } catch (e: Exception) {
-                FaceResult.NoFace("error: ${e.javaClass.simpleName}")
+            } catch (e: Throwable) {
+                FaceResult.NoFace("error: ${e.javaClass.simpleName}: ${e.message}")
             }
+            val n = frames.incrementAndGet()
+            main.post { frameCount = n }
             when (mode) {
                 CameraMode.Enroll -> when (r) {
                     is FaceResult.Found -> {
                         lastSample.set(now)
-                        val n = taken.incrementAndGet()
+                        val k = taken.incrementAndGet()
                         main.post {
                             samples.add(r.embedding)
-                            status = PROMPTS.getOrElse(n) { "Done" }
+                            status = PROMPTS.getOrElse(k) { "Done" }
                         }
                     }
                     is FaceResult.NoFace -> main.post {
@@ -112,6 +123,11 @@ fun CameraScreen(mode: CameraMode, onFinished: (List<FloatArray>?) -> Unit) {
                         is FaceResult.NoFace -> "No usable face: ${r.reason}"
                     }
                     main.post { status = text }
+                    // Also note it in the activity log, at most every few seconds.
+                    if (now - lastLogged.get() > 3000) {
+                        lastLogged.set(now)
+                        Stats.log("Test: $text")
+                    }
                 }
             }
         }
@@ -119,8 +135,8 @@ fun CameraScreen(mode: CameraMode, onFinished: (List<FloatArray>?) -> Unit) {
             try {
                 FrameSource.bind(context, lifecycleOwner, preview, analysis)
                 status = if (mode == CameraMode.Enroll) PROMPTS[0] else "Looking…"
-            } catch (e: Exception) {
-                status = "Camera error: ${e.message}"
+            } catch (e: Throwable) {
+                status = "Camera error: ${e.javaClass.simpleName}: ${e.message}"
             }
         }
         onDispose {
@@ -141,6 +157,7 @@ fun CameraScreen(mode: CameraMode, onFinished: (List<FloatArray>?) -> Unit) {
         Modifier
             .fillMaxSize()
             .safeDrawingPadding()
+            .verticalScroll(rememberScrollState())
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
@@ -150,6 +167,17 @@ fun CameraScreen(mode: CameraMode, onFinished: (List<FloatArray>?) -> Unit) {
         )
         Box(Modifier.fillMaxWidth().aspectRatio(3f / 4f)) {
             AndroidView({ previewView }, Modifier.fillMaxSize())
+            // Overlaid on the preview so it's visible on any screen size.
+            Text(
+                status + "\nFrames checked: $frameCount",
+                color = Color.White,
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .fillMaxWidth()
+                    .background(Color.Black.copy(alpha = 0.6f))
+                    .padding(12.dp),
+            )
         }
         if (mode == CameraMode.Enroll) {
             LinearProgressIndicator(
@@ -157,7 +185,6 @@ fun CameraScreen(mode: CameraMode, onFinished: (List<FloatArray>?) -> Unit) {
                 modifier = Modifier.fillMaxWidth(),
             )
         }
-        Text(status, style = MaterialTheme.typography.titleMedium)
         if (mode == CameraMode.Enroll) {
             Text(
                 "Hold the phone as you normally do, in good light. Glasses are fine if you usually wear them.",
