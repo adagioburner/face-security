@@ -42,7 +42,6 @@ class GuardService : LifecycleService() {
     private lateinit var store: FaceStore
     private lateinit var engine: FaceEngine
     private lateinit var worker: ExecutorService
-    private val wake = Channel<String>(Channel.CONFLATED)
     private var earphones: EarphoneWatch? = null
 
     private val screenReceiver = object : BroadcastReceiver() {
@@ -100,7 +99,7 @@ class GuardService : LifecycleService() {
             worker.execute { engine.close() }
             worker.shutdown()
         }
-        Stats.update { it.copy(running = false) }
+        Stats.update { it.copy(running = false, paused = false) }
         Stats.log("Protection off")
         super.onDestroy()
     }
@@ -123,22 +122,33 @@ class GuardService : LifecycleService() {
                 while (!isUnlockedAndOn()) wake.receive()
                 continue
             }
-            // Sleep, but wake early if the screen turns off.
-            val event = withTimeoutOrNull(delayMs) { wake.receive() }
-            if (event != null) continue
-            if (!isUnlockedAndOn()) continue
-
             val n = prefs.intervalSec * 1000L
+            // Decide about trusted Wi-Fi before waiting, so a change shows up right away.
             val trusted = TrustedWifi.onTrusted(this)
             if (trusted != pausedOnWifi) {
                 pausedOnWifi = trusted
-                Stats.log(if (trusted) "Paused: on trusted Wi-Fi" else "Resumed: left trusted Wi-Fi")
+                Stats.update { it.copy(paused = trusted) }
+                Stats.log(if (trusted) "Paused: on trusted Wi-Fi" else "Resumed: not on trusted Wi-Fi")
+                // Check soon after resuming instead of waiting a full interval.
+                if (!trusted) delayMs = minOf(delayMs, RESUME_CHECK_MS)
             }
             if (trusted) {
                 misses = 0
                 delayMs = n
+                // Re-check the network every interval, or right away when settings change.
+                withTimeoutOrNull(n) { wake.receive() }
                 continue
             }
+
+            // Sleep, but wake early if the screen turns off or settings change.
+            val event = withTimeoutOrNull(delayMs) { wake.receive() }
+            if (event != null) {
+                if (event == EVENT_SETTINGS) delayMs = minOf(delayMs, RESUME_CHECK_MS)
+                continue
+            }
+            if (!isUnlockedAndOn()) continue
+            if (TrustedWifi.onTrusted(this)) continue
+
             when (val o = check()) {
                 is Outcome.Match -> {
                     misses = 0
@@ -236,6 +246,16 @@ class GuardService : LifecycleService() {
     }
 
     companion object {
+        /** Shared so the UI can nudge the running service when settings change. */
+        private val wake = Channel<String>(Channel.CONFLATED)
+        private const val EVENT_SETTINGS = "settings"
+        private const val RESUME_CHECK_MS = 3000L
+
+        /** Tell a running service that settings (like trusted Wi-Fi) changed. */
+        fun settingsChanged() {
+            wake.trySend(EVENT_SETTINGS)
+        }
+
         private const val WARMUP_MS = 300L // let auto-exposure settle
         private const val LOOK_MS = 1500L
 

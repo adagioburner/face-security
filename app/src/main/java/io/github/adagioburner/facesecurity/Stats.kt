@@ -11,6 +11,7 @@ import java.util.Locale
 object Stats {
     data class Snapshot(
         val running: Boolean = false,
+        val paused: Boolean = false,
         val checks: Int = 0,
         val matches: Int = 0,
         val misses: Int = 0,

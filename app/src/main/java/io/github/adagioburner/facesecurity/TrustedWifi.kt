@@ -20,8 +20,10 @@ object TrustedWifi {
     fun list(context: Context): Set<String> =
         context.getSharedPreferences("settings", Context.MODE_PRIVATE).getStringSet(KEY, emptySet())!!.toSet()
 
-    private fun save(context: Context, set: Set<String>) =
+    private fun save(context: Context, set: Set<String>) {
         context.getSharedPreferences("settings", Context.MODE_PRIVATE).edit().putStringSet(KEY, set).apply()
+        GuardService.settingsChanged()
+    }
 
     fun add(context: Context, ssid: String) = save(context, list(context) + ssid)
     fun remove(context: Context, ssid: String) = save(context, list(context) - ssid)
