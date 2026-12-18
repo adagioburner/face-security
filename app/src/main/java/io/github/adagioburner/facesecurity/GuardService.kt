@@ -1,0 +1,239 @@
+package io.github.adagioburner.facesecurity
+
+import android.app.KeyguardManager
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
+import android.os.PowerManager
+import android.os.SystemClock
+import androidx.camera.core.ImageAnalysis
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.LifecycleService
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Foreground service that, while the screen is on and unlocked, takes a quick look through the
+ * front camera every so often and locks the phone if someone else's face is seen too many times
+ * in a row. Must be started while the app is on screen (Android 14+ rule for camera services).
+ */
+class GuardService : LifecycleService() {
+
+    private sealed interface Outcome {
+        data class Match(val score: Float) : Outcome
+        data class Mismatch(val score: Float) : Outcome
+        data class NoFace(val reason: String) : Outcome
+        data class Skipped(val reason: String) : Outcome
+    }
+
+    private lateinit var prefs: Prefs
+    private lateinit var store: FaceStore
+    private lateinit var engine: FaceEngine
+    private lateinit var worker: ExecutorService
+    private val wake = Channel<String>(Channel.CONFLATED)
+
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            wake.trySend(intent.action ?: "")
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        Notifications.createChannels(this)
+        try {
+            ServiceCompat.startForeground(
+                this, Notifications.ID_SERVICE, Notifications.service(this),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA,
+            )
+        } catch (e: Exception) {
+            // Started from the background on Android 14+: not allowed to use the camera.
+            Stats.log("Could not start: ${e.javaClass.simpleName}. Open the app to turn on.")
+            Notifications.rearm(this)
+            stopSelf()
+            return
+        }
+        Notifications.cancel(this, Notifications.ID_REARM)
+        prefs = Prefs(this)
+        store = FaceStore(this)
+        worker = Executors.newSingleThreadExecutor()
+        engine = FaceEngine(this)
+        ContextCompat.registerReceiver(
+            this, screenReceiver,
+            IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_USER_PRESENT)
+            },
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        Stats.update { it.copy(running = true) }
+        Stats.log("Protection on")
+        lifecycleScope.launch { guardLoop() }
+    }
+
+    override fun onDestroy() {
+        if (::worker.isInitialized) {
+            unregisterReceiver(screenReceiver)
+            worker.execute { engine.close() }
+            worker.shutdown()
+        }
+        Stats.update { it.copy(running = false) }
+        Stats.log("Protection off")
+        super.onDestroy()
+    }
+
+    private fun isUnlockedAndOn(): Boolean {
+        val pm = getSystemService(PowerManager::class.java)
+        val km = getSystemService(KeyguardManager::class.java)
+        return pm.isInteractive && !km.isKeyguardLocked
+    }
+
+    private suspend fun guardLoop() {
+        var misses = 0
+        var noFaces = 0
+        var delayMs = prefs.intervalSec * 1000L
+        while (true) {
+            if (!isUnlockedAndOn()) {
+                // Locked or screen off: reset and wait until someone unlocks.
+                misses = 0
+                noFaces = 0
+                delayMs = prefs.intervalSec * 1000L
+                while (!isUnlockedAndOn()) wake.receive()
+                continue
+            }
+            // Sleep, but wake early if the screen turns off.
+            val event = withTimeoutOrNull(delayMs) { wake.receive() }
+            if (event != null) continue
+            if (!isUnlockedAndOn()) continue
+
+            val n = prefs.intervalSec * 1000L
+            when (val o = check()) {
+                is Outcome.Match -> {
+                    misses = 0
+                    noFaces = 0
+                    delayMs = if (delayMs < n) n else minOf((delayMs * 1.5).toLong(), 2 * n)
+                    Stats.update { it.copy(matches = it.matches + 1, lastScore = o.score) }
+                    Stats.log("You (score %.2f)".format(o.score))
+                }
+                is Outcome.Mismatch -> {
+                    misses++
+                    noFaces = 0
+                    Stats.update { it.copy(misses = it.misses + 1, lastScore = o.score) }
+                    Stats.log("Not you (score %.2f), %d/%d".format(o.score, misses, prefs.missesToLock))
+                    if (misses >= prefs.missesToLock) {
+                        lock("unrecognized face")
+                        misses = 0
+                    }
+                    delayMs = prefs.retrySec * 1000L
+                }
+                is Outcome.NoFace -> {
+                    noFaces++
+                    Stats.update { it.copy(noFace = it.noFace + 1) }
+                    val k = prefs.noFaceToLock
+                    Stats.log(if (k > 0) "No face (${o.reason}), $noFaces/$k" else "No face (${o.reason})")
+                    if (k in 1..noFaces) {
+                        lock("no face seen")
+                        noFaces = 0
+                    }
+                    delayMs = n
+                }
+                is Outcome.Skipped -> {
+                    Stats.update { it.copy(skipped = it.skipped + 1) }
+                    Stats.log("Skipped (${o.reason})")
+                    delayMs = n
+                }
+            }
+        }
+    }
+
+    private fun lock(why: String) {
+        Stats.update { it.copy(locks = it.locks + 1) }
+        if (LockAccessibilityService.lockNow()) {
+            Stats.log("Locked: $why")
+        } else {
+            Stats.log("Wanted to lock ($why) but the accessibility service is off")
+            Notifications.problem(this, "Turn on its accessibility service so it can lock the screen.")
+        }
+    }
+
+    /** Opens the front camera, looks for up to ~2 s, closes it. */
+    private suspend fun check(): Outcome {
+        val enrolled = store.load()
+        if (enrolled.isEmpty()) return Outcome.Skipped("no face enrolled")
+
+        val result = CompletableDeferred<FaceResult?>()
+        val lastNoFace = AtomicReference<FaceResult.NoFace?>(null)
+        val frames = AtomicInteger(0)
+        val analysis: ImageAnalysis = FrameSource.analysis()
+        val start = SystemClock.elapsedRealtime()
+        analysis.setAnalyzer(worker) { image ->
+            val t = SystemClock.elapsedRealtime() - start
+            if (result.isCompleted || t < WARMUP_MS) {
+                image.close()
+                return@setAnalyzer
+            }
+            frames.incrementAndGet()
+            val r = try {
+                engine.analyze(FrameSource.toUprightBitmap(image))
+            } catch (e: Exception) {
+                FaceResult.NoFace("error: ${e.javaClass.simpleName}")
+            }
+            when {
+                r is FaceResult.Found -> result.complete(r)
+                t > WARMUP_MS + LOOK_MS -> result.complete(r)
+                else -> lastNoFace.set(r as FaceResult.NoFace)
+            }
+        }
+
+        val outcome = try {
+            val provider = FrameSource.bind(this, this, analysis)
+            try {
+                val r = withTimeoutOrNull(WARMUP_MS + LOOK_MS + 1500) { result.await() } ?: lastNoFace.get()
+                when (r) {
+                    is FaceResult.Found -> {
+                        val score = withContext(Dispatchers.Default) { FaceEngine.bestScore(r.embedding, enrolled) }
+                        if (score >= prefs.threshold) Outcome.Match(score) else Outcome.Mismatch(score)
+                    }
+                    is FaceResult.NoFace -> Outcome.NoFace(r.reason)
+                    null -> Outcome.Skipped(if (frames.get() == 0) "camera busy or unavailable" else "timeout")
+                }
+            } finally {
+                provider.unbind(analysis)
+            }
+        } catch (e: Exception) {
+            Outcome.Skipped("camera error: ${e.javaClass.simpleName}")
+        }
+        result.complete(null)
+        analysis.clearAnalyzer()
+        val ms = SystemClock.elapsedRealtime() - start
+        Stats.update { it.copy(checks = it.checks + 1, cameraMs = it.cameraMs + ms) }
+        return outcome
+    }
+
+    companion object {
+        private const val WARMUP_MS = 300L // let auto-exposure settle
+        private const val LOOK_MS = 1500L
+
+        /** Call only while the app is on screen. */
+        fun start(context: Context) {
+            ContextCompat.startForegroundService(context, Intent(context, GuardService::class.java))
+        }
+
+        fun stop(context: Context) {
+            context.stopService(Intent(context, GuardService::class.java))
+        }
+    }
+}

@@ -1,0 +1,313 @@
+package io.github.adagioburner.facesecurity
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import kotlin.math.roundToInt
+
+class MainActivity : ComponentActivity() {
+
+    /** Bumped on resume so the UI re-reads permissions and settings changed elsewhere. */
+    private var resumeTick by mutableIntStateOf(0)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        Notifications.createChannels(this)
+        setContent {
+            MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
+                Surface(Modifier.fillMaxSize()) {
+                    App(resumeTick)
+                }
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumeTick++
+        // Opening the app (or tapping the re-arm notification) is the moment Android lets us start the camera service.
+        if (Prefs(this).armed && isReady(this) && !Stats.state.value.running) GuardService.start(this)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+    }
+
+    companion object {
+        const val EXTRA_REARM = "rearm"
+
+        fun hasCamera(c: Context) =
+            ContextCompat.checkSelfPermission(c, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+        fun hasNotifications(c: Context) = Build.VERSION.SDK_INT < 33 ||
+            ContextCompat.checkSelfPermission(c, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+
+        fun isReady(c: Context) =
+            hasCamera(c) && FaceStore(c).hasFace() && LockAccessibilityService.isEnabled(c)
+    }
+}
+
+private enum class Screen { Home, Enroll, Test }
+
+@Composable
+private fun App(resumeTick: Int) {
+    val context = LocalContext.current
+    var screen by remember { mutableStateOf(Screen.Home) }
+    var tick by remember { mutableIntStateOf(0) }
+
+    when (screen) {
+        Screen.Enroll -> {
+            BackHandler { screen = Screen.Home }
+            CameraScreen(
+                mode = CameraMode.Enroll,
+                onFinished = { samples ->
+                    if (samples != null) FaceStore(context).save(samples)
+                    tick++
+                    screen = Screen.Home
+                    if (Prefs(context).armed && MainActivity.isReady(context)) GuardService.start(context)
+                },
+            )
+        }
+        Screen.Test -> {
+            BackHandler { screen = Screen.Home }
+            CameraScreen(mode = CameraMode.Test, onFinished = {
+                screen = Screen.Home
+                if (Prefs(context).armed && MainActivity.isReady(context)) GuardService.start(context)
+            })
+        }
+        Screen.Home -> {
+            // Read both ticks so state is re-read after resume or enrollment.
+            val key = resumeTick + tick
+            val ready = remember(key) { MainActivity.isReady(context) }
+            val openCamera = { s: Screen ->
+                GuardService.stop(context) // free the camera
+                screen = s
+            }
+            if (!ready) SetupScreen(key, onEnroll = { openCamera(Screen.Enroll) })
+            else HomeScreen(key, onEnroll = { openCamera(Screen.Enroll) }, onTest = { openCamera(Screen.Test) })
+        }
+    }
+}
+
+@Composable
+private fun Page(content: @Composable () -> Unit) {
+    Column(
+        Modifier
+            .fillMaxSize()
+            .safeDrawingPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) { content() }
+}
+
+@Composable
+private fun Step(number: Int, title: String, done: Boolean, body: String, action: String?, onAction: () -> Unit) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                (if (done) "✓ " else "$number. ") + title,
+                style = MaterialTheme.typography.titleMedium,
+            )
+            Text(body, style = MaterialTheme.typography.bodyMedium)
+            if (!done && action != null) Button(onClick = onAction) { Text(action) }
+        }
+    }
+}
+
+@Composable
+private fun SetupScreen(key: Int, onEnroll: () -> Unit) {
+    val context = LocalContext.current
+    var permTick by remember { mutableIntStateOf(0) }
+    val camera = remember(key, permTick) { MainActivity.hasCamera(context) }
+    val notifications = remember(key, permTick) { MainActivity.hasNotifications(context) }
+    val face = remember(key) { FaceStore(context).hasFace() }
+    val accessibility = remember(key) { LockAccessibilityService.isEnabled(context) }
+    val askPermissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        permTick++
+    }
+
+    Page {
+        Text("Set up Face Security", style = MaterialTheme.typography.headlineSmall)
+        Text(
+            "While your phone is unlocked, this app looks through the front camera every so often. " +
+                "If someone else is using it, it locks the screen. Everything stays on the phone.",
+        )
+        Step(
+            1, "Allow the camera", camera && notifications,
+            "The camera is needed to see who is using the phone. Notifications let it tell you when it needs to be turned back on after a restart.",
+            "Allow",
+        ) {
+            val perms = buildList {
+                add(Manifest.permission.CAMERA)
+                if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            askPermissions.launch(perms.toTypedArray())
+        }
+        Step(
+            2, "Register your face", face,
+            "Android doesn't let apps use the face you set up for unlocking, so this app keeps its own copy: " +
+                "a set of numbers describing your face, not a photo, stored only in this app.",
+            if (camera) "Register my face" else null,
+            onEnroll,
+        )
+        Step(
+            3, "Let it lock the screen", accessibility,
+            "Turn on \"${context.getString(R.string.accessibility_label)}\" under Accessibility. It's only used to lock the screen.\n\n" +
+                "If the switch is greyed out (\"Restricted setting\"), open App info for Face Security, tap ⋮ in the corner, choose \"Allow restricted settings\", then try again.",
+            "Open Accessibility settings",
+        ) {
+            context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }
+        if (!accessibility) {
+            OutlinedButton(onClick = {
+                context.startActivity(
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
+                )
+            }) { Text("Open App info") }
+        }
+    }
+}
+
+@Composable
+private fun HomeScreen(key: Int, onEnroll: () -> Unit, onTest: () -> Unit) {
+    val context = LocalContext.current
+    val prefs = remember { Prefs(context) }
+    val stats by Stats.state.collectAsState()
+    var armed by remember(key) { mutableStateOf(prefs.armed) }
+    var interval by remember(key) { mutableIntStateOf(prefs.intervalSec) }
+    var misses by remember(key) { mutableIntStateOf(prefs.missesToLock) }
+    var noFace by remember(key) { mutableIntStateOf(prefs.noFaceToLock) }
+    var threshold by remember(key) { mutableStateOf(prefs.threshold) }
+
+    Page {
+        Text("Face Security", style = MaterialTheme.typography.headlineSmall)
+        Card(Modifier.fillMaxWidth()) {
+            Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Protection", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        when {
+                            stats.running -> "On"
+                            armed -> "Starting…"
+                            else -> "Off"
+                        }
+                    )
+                }
+                Switch(checked = armed, onCheckedChange = {
+                    armed = it
+                    prefs.armed = it
+                    if (it) GuardService.start(context) else GuardService.stop(context)
+                })
+            }
+        }
+
+        SettingSlider(
+            "Check every", "$interval s", interval.toFloat(), 10f..120f, steps = 21,
+        ) { interval = (it / 5).roundToInt() * 5; prefs.intervalSec = interval }
+        Text(
+            "After a match it waits up to twice this long. After a face it doesn't know, it checks again in ${prefs.retrySec} s.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        SettingSlider(
+            "Lock after unrecognized face", "$misses time" + if (misses == 1) "" else "s", misses.toFloat(), 1f..5f, steps = 3,
+        ) { misses = it.roundToInt(); prefs.missesToLock = misses }
+        SettingSlider(
+            "Lock when no face is seen", if (noFace == 0) "Never" else "after $noFace checks", noFace.toFloat(), 0f..10f, steps = 9,
+        ) { noFace = it.roundToInt(); prefs.noFaceToLock = noFace }
+        SettingSlider(
+            "Match strictness", "%.2f".format(threshold), threshold, 0.25f..0.75f, steps = 9,
+        ) { threshold = (it * 20).roundToInt() / 20f; prefs.threshold = threshold }
+        Text(
+            "Higher is stricter. Use \"Test recognition\" to see your scores; set this a bit below your usual score.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = onTest) { Text("Test recognition") }
+            OutlinedButton(onClick = onEnroll) { Text("Re-register face") }
+        }
+
+        Text("Activity", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "Checks: ${stats.checks}   You: ${stats.matches}   Not you: ${stats.misses}   No face: ${stats.noFace}\n" +
+                "Skipped: ${stats.skipped}   Locks: ${stats.locks}\n" +
+                "Camera on: %.1f s total, %.2f s per check".format(
+                    stats.cameraMs / 1000.0, if (stats.checks > 0) stats.cameraMs / 1000.0 / stats.checks else 0.0,
+                ) + (stats.lastScore?.let { "\nLast score: %.2f".format(it) } ?: ""),
+            style = MaterialTheme.typography.bodySmall,
+        )
+        OutlinedButton(onClick = { Stats.reset() }) { Text("Reset counters") }
+        Text(
+            stats.log.joinToString("\n").ifEmpty { "No activity yet." },
+            fontFamily = FontFamily.Monospace,
+            fontSize = 11.sp,
+        )
+    }
+}
+
+@Composable
+private fun SettingSlider(
+    label: String,
+    value: String,
+    current: Float,
+    range: ClosedFloatingPointRange<Float>,
+    steps: Int,
+    onChange: (Float) -> Unit,
+) {
+    Column {
+        Row {
+            Text(label, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+            Text(value, fontWeight = FontWeight.Bold)
+        }
+        Slider(value = current, onValueChange = onChange, valueRange = range, steps = steps)
+    }
+}

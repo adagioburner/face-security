@@ -1,0 +1,40 @@
+package io.github.adagioburner.facesecurity
+
+import android.content.Context
+import android.content.SharedPreferences
+
+/** User settings, stored in SharedPreferences so the service and the UI read the same values. */
+class Prefs(context: Context) {
+    private val sp: SharedPreferences =
+        context.applicationContext.getSharedPreferences("settings", Context.MODE_PRIVATE)
+
+    /** Seconds between checks while the face keeps matching (N). */
+    var intervalSec: Int
+        get() = sp.getInt("interval_sec", 30)
+        set(v) = sp.edit().putInt("interval_sec", v).apply()
+
+    /** Unrecognized faces in a row before locking (M). */
+    var missesToLock: Int
+        get() = sp.getInt("misses_to_lock", 2)
+        set(v) = sp.edit().putInt("misses_to_lock", v).apply()
+
+    /** Checks in a row with no usable face before locking. 0 = never lock for "no face". */
+    var noFaceToLock: Int
+        get() = sp.getInt("no_face_to_lock", 0)
+        set(v) = sp.edit().putInt("no_face_to_lock", v).apply()
+
+    /** Cosine similarity at or above which a face counts as yours. */
+    var threshold: Float
+        get() = sp.getFloat("threshold", 0.45f)
+        set(v) = sp.edit().putFloat("threshold", v).apply()
+
+    /** Seconds before re-checking after an unrecognized face. */
+    var retrySec: Int
+        get() = sp.getInt("retry_sec", 5)
+        set(v) = sp.edit().putInt("retry_sec", v).apply()
+
+    /** Whether the user wants protection on. The service is re-armed when the app opens. */
+    var armed: Boolean
+        get() = sp.getBoolean("armed", false)
+        set(v) = sp.edit().putBoolean("armed", v).apply()
+}
