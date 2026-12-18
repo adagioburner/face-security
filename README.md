@@ -22,8 +22,10 @@ won't expect.
   unknown face it re-checks in 5 seconds, so M misses lock quickly.
 - **No face in view** (looking away, phone on a table) doesn't count as a miss. You can
   optionally lock after K checks in a row with no face.
-- **Locking:** an accessibility service calls `GLOBAL_ACTION_LOCK_SCREEN` (Android 9+).
-  It reads no screen content.
+- **Locking:** the app is a device admin with a single policy, "lock the screen", and calls
+  `DevicePolicyManager.lockNow()`. After that lock, Android usually asks for your PIN or
+  password rather than face or fingerprint. A device admin app also can't be uninstalled
+  until it's deactivated.
 
 ## Defaults
 
@@ -45,8 +47,8 @@ Use **Test recognition** in the app to see your own scores, then set strictness 
 - **After a reboot** Android doesn't allow a camera service to start in the background
   (Android 14+), so the app posts a "Tap to turn protection back on" notification. Opening
   the app also re-arms it.
-- **Someone who knows it's there** can force-stop the app or turn off its accessibility
-  service from Settings.
+- **Someone who knows it's there** can force-stop the app or deactivate its device admin
+  from Settings.
 
 ## Building
 
@@ -55,5 +57,11 @@ Every push builds a debug APK in GitHub Actions; download it from the run's arti
 
 ### Installing a sideloaded build
 
-Android 13+ greys out the accessibility switch for apps installed outside the Play Store.
-Open **App info → ⋮ → Allow restricted settings**, then turn the service on.
+Android 13+ may block device admin activation for apps installed outside the Play Store.
+If so, open **App info → ⋮ → Allow restricted settings**, then tap Activate again.
+
+### Signing
+
+CI builds a signed release APK when these repository secrets are set:
+`SIGNING_KEYSTORE_BASE64`, `SIGNING_STORE_PASSWORD`, `SIGNING_KEY_ALIAS`, `SIGNING_KEY_PASSWORD`.
+Without them it only builds the debug APK.

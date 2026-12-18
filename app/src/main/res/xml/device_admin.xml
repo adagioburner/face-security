@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<device-admin>
+    <uses-policies>
+        <!-- Only policy used: lock the screen now. -->
+        <force-lock />
+    </uses-policies>
+</device-admin>

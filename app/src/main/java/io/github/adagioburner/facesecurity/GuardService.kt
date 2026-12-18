@@ -161,11 +161,11 @@ class GuardService : LifecycleService() {
 
     private fun lock(why: String) {
         Stats.update { it.copy(locks = it.locks + 1) }
-        if (LockAccessibilityService.lockNow()) {
+        if (LockAdmin.lockNow(this)) {
             Stats.log("Locked: $why")
         } else {
-            Stats.log("Wanted to lock ($why) but the accessibility service is off")
-            Notifications.problem(this, "Turn on its accessibility service so it can lock the screen.")
+            Stats.log("Wanted to lock ($why) but screen-lock permission is off")
+            Notifications.problem(this, "Open the app and allow it to lock the screen.")
         }
     }
 

@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Face Security</string>
-    <string name="accessibility_label">Face Security lock</string>
-    <string name="accessibility_description">Lets Face Security lock the screen when someone other than you is using the phone. It reads no screen content.</string>
+    <string name="admin_label">Face Security</string>
+    <string name="admin_description">Locks the screen when someone other than you is using the phone.</string>
+    <string name="admin_explanation">Face Security only uses this to lock the screen when it sees a face that isn\'t yours. It can\'t erase data or change your password.</string>
 </resources>

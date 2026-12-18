@@ -91,7 +91,7 @@ class MainActivity : ComponentActivity() {
             ContextCompat.checkSelfPermission(c, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
         fun isReady(c: Context) =
-            hasCamera(c) && FaceStore(c).hasFace() && LockAccessibilityService.isEnabled(c)
+            hasCamera(c) && FaceStore(c).hasFace() && LockAdmin.isEnabled(c)
     }
 }
 
@@ -170,7 +170,7 @@ private fun SetupScreen(key: Int, onEnroll: () -> Unit) {
     val camera = remember(key, permTick) { MainActivity.hasCamera(context) }
     val notifications = remember(key, permTick) { MainActivity.hasNotifications(context) }
     val face = remember(key) { FaceStore(context).hasFace() }
-    val accessibility = remember(key) { LockAccessibilityService.isEnabled(context) }
+    val admin = remember(key) { LockAdmin.isEnabled(context) }
     val askPermissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         permTick++
     }
@@ -200,14 +200,17 @@ private fun SetupScreen(key: Int, onEnroll: () -> Unit) {
             onEnroll,
         )
         Step(
-            3, "Let it lock the screen", accessibility,
-            "Turn on \"${context.getString(R.string.accessibility_label)}\" under Accessibility. It's only used to lock the screen.\n\n" +
-                "If the switch is greyed out (\"Restricted setting\"), open App info for Face Security, tap ⋮ in the corner, choose \"Allow restricted settings\", then try again.",
-            "Open Accessibility settings",
+            3, "Let it lock the screen", admin,
+            "Android will show a screen asking to activate Face Security as a device admin. " +
+                "The only thing it's allowed to do is lock the screen. After it locks, Android usually asks for your PIN or password " +
+                "instead of your face or fingerprint.\n\n" +
+                "If Android says the setting is restricted, open App info, tap ⋮ in the corner, " +
+                "choose \"Allow restricted settings\", then try again.",
+            if (face) "Activate" else null,
         ) {
-            context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            context.startActivity(LockAdmin.activationIntent(context))
         }
-        if (!accessibility) {
+        if (!admin) {
             OutlinedButton(onClick = {
                 context.startActivity(
                     Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
