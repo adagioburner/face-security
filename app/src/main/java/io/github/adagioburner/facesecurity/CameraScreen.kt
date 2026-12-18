@@ -6,17 +6,13 @@ import android.os.SystemClock
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -32,9 +28,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -153,43 +147,39 @@ fun CameraScreen(mode: CameraMode, onFinished: (List<FloatArray>?) -> Unit) {
         }
     }
 
+    // Text and buttons first, preview takes whatever height is left, so nothing is pushed off
+    // screen on wide displays such as an unfolded foldable.
     Column(
         Modifier
             .fillMaxSize()
             .safeDrawingPadding()
-            .verticalScroll(rememberScrollState())
             .padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(
             if (mode == CameraMode.Enroll) "Register your face" else "Test recognition",
             style = MaterialTheme.typography.headlineSmall,
         )
-        Box(Modifier.fillMaxWidth().aspectRatio(3f / 4f)) {
-            AndroidView({ previewView }, Modifier.fillMaxSize())
-            // Overlaid on the preview so it's visible on any screen size.
-            Text(
-                status + "\nFrames checked: $frameCount",
-                color = Color.White,
-                style = MaterialTheme.typography.titleMedium,
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .fillMaxWidth()
-                    .background(Color.Black.copy(alpha = 0.6f))
-                    .padding(12.dp),
-            )
-        }
+        Text(status, style = MaterialTheme.typography.titleMedium)
+        Text("Frames checked: $frameCount", style = MaterialTheme.typography.bodySmall)
         if (mode == CameraMode.Enroll) {
             LinearProgressIndicator(
                 progress = { samples.size / SAMPLES.toFloat() },
                 modifier = Modifier.fillMaxWidth(),
             )
-        }
-        if (mode == CameraMode.Enroll) {
             Text(
                 "Hold the phone as you normally do, in good light. Glasses are fine if you usually wear them.",
                 style = MaterialTheme.typography.bodySmall,
             )
+        }
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .weight(1f),
+        ) {
+            AndroidView({ previewView }, Modifier.fillMaxSize())
+        }
+        if (mode == CameraMode.Enroll) {
             OutlinedButton(onClick = { onFinished(null) }) { Text("Cancel") }
         } else {
             Button(onClick = { onFinished(null) }) { Text("Done") }
