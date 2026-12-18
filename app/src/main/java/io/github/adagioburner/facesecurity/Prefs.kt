@@ -23,6 +23,11 @@ class Prefs(context: Context) {
         get() = sp.getFloat("threshold", 0.45f)
         set(v) = sp.edit().putFloat("threshold", v).apply()
 
+    /** Lock when Bluetooth earphones disconnect while the phone is unlocked. */
+    var lockOnEarphonesLost: Boolean
+        get() = sp.getBoolean("lock_on_earphones_lost", true)
+        set(v) = sp.edit().putBoolean("lock_on_earphones_lost", v).apply()
+
     /** Seconds before re-checking after an unrecognized face. */
     var retrySec: Int
         get() = sp.getInt("retry_sec", 5)

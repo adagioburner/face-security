@@ -25,6 +25,9 @@ won't expect.
 - **Trusted Wi-Fi (optional):** checks pause on Wi-Fi networks you mark as trusted. Android
   only reveals the Wi-Fi name to apps with precise location permission, so the app asks for
   it when you tap "Trust". Without it, everything else works; there's just no pause.
+- **Earphones:** if Bluetooth earphones disconnect while the phone is unlocked, it locks
+  (on by default, can be switched off). Uses the audio device list, so no Bluetooth
+  permission. A 2-second recheck ignores headsets briefly switching profiles for calls.
 - **Locking:** the app is a device admin with a single policy, "lock the screen", and calls
   `DevicePolicyManager.lockNow()`. After that lock, Android usually asks for your PIN or
   password rather than face or fingerprint. A device admin app also can't be uninstalled

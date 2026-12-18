@@ -270,6 +270,19 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onTest: () -> Unit) {
             style = MaterialTheme.typography.bodySmall,
         )
 
+        var earphones by remember(key) { mutableStateOf(prefs.lockOnEarphonesLost) }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Lock when earphones disconnect", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "If Bluetooth earphones drop while the phone is unlocked, for example because someone walked off with it, lock right away. " +
+                        "Switching them off yourself will lock too.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Switch(checked = earphones, onCheckedChange = { earphones = it; prefs.lockOnEarphonesLost = it })
+        }
+
         TrustedWifiSection(key)
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

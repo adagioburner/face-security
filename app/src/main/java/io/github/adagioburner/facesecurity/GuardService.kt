@@ -43,6 +43,7 @@ class GuardService : LifecycleService() {
     private lateinit var engine: FaceEngine
     private lateinit var worker: ExecutorService
     private val wake = Channel<String>(Channel.CONFLATED)
+    private var earphones: EarphoneWatch? = null
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -81,6 +82,9 @@ class GuardService : LifecycleService() {
             },
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
+        earphones = EarphoneWatch(this) { name ->
+            if (prefs.lockOnEarphonesLost && isUnlockedAndOn()) lock("$name disconnected")
+        }.also { it.start() }
         Stats.update { it.copy(running = true) }
         Stats.log("Protection on")
         lifecycleScope.launch { guardLoop() }
@@ -89,6 +93,7 @@ class GuardService : LifecycleService() {
     override fun onDestroy() {
         if (::worker.isInitialized) {
             unregisterReceiver(screenReceiver)
+            earphones?.stop()
             worker.execute { engine.close() }
             worker.shutdown()
         }
