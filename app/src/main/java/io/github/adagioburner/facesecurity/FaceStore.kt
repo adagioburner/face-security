@@ -7,7 +7,8 @@ import java.io.File
 
 /** The owner's enrolled face embeddings, kept in the app's private storage. */
 class FaceStore(context: Context) {
-    private val file = File(context.applicationContext.noBackupFilesDir, "owner_face_v2.bin" // v2: brightness-normalized embeddings; older ones need re-registering)
+    // v2: brightness-normalized embeddings; faces registered with older builds must be registered again.
+    private val file = File(context.applicationContext.noBackupFilesDir, "owner_face_v2.bin")
 
     fun hasFace(): Boolean = file.exists() && load().isNotEmpty()
 
