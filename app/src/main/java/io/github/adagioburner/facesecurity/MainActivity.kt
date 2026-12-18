@@ -240,6 +240,7 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onAddAngle: () -> Unit, o
     var interval by remember(key) { mutableIntStateOf(prefs.intervalSec) }
     var misses by remember(key) { mutableIntStateOf(prefs.missesToLock) }
     var threshold by remember(key) { mutableStateOf(prefs.threshold) }
+    var noFace by remember(key) { mutableIntStateOf(prefs.noFaceToLock) }
 
     Page {
         Text("Face Security", style = MaterialTheme.typography.headlineSmall)
@@ -274,6 +275,13 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onAddAngle: () -> Unit, o
         SettingSlider(
             "Lock after unrecognized face", "$misses time" + if (misses == 1) "" else "s", misses.toFloat(), 1f..5f, steps = 3,
         ) { misses = it.roundToInt(); prefs.missesToLock = misses }
+        SettingSlider(
+            "Lock when no face is seen", if (noFace == 0) "Never" else "after $noFace checks", noFace.toFloat(), 0f..10f, steps = 9,
+        ) { noFace = it.roundToInt(); prefs.noFaceToLock = noFace }
+        Text(
+            "Counts checks in a row where no face is visible. Checks in low light don't count, so a dim room won't lock you out.",
+            style = MaterialTheme.typography.bodySmall,
+        )
         SettingSlider(
             "Match strictness", "%.2f".format(threshold), threshold, 0.25f..0.75f, steps = 9,
         ) { threshold = (it * 20).roundToInt() / 20f; prefs.threshold = threshold }

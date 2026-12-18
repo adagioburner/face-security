@@ -115,6 +115,7 @@ class GuardService : LifecycleService() {
 
     private suspend fun guardLoop() {
         var misses = 0
+        var noFaces = 0 // checks in a row with no face, in usable light
         var pausedOnWifi = false
         var prevLight: Float? = null // brightness at the previous check, while continuously unlocked
         var delayMs = prefs.intervalSec * 1000L
@@ -122,6 +123,7 @@ class GuardService : LifecycleService() {
             if (!isUnlockedAndOn()) {
                 // Locked or screen off: reset and wait until someone unlocks.
                 misses = 0
+                noFaces = 0
                 prevLight = null
                 delayMs = prefs.intervalSec * 1000L
                 phase("waiting for unlock")
@@ -148,6 +150,7 @@ class GuardService : LifecycleService() {
             }
             if (trusted) {
                 misses = 0
+                noFaces = 0
                 prevLight = null
                 delayMs = n
                 phase("paused on trusted Wi-Fi")
@@ -186,12 +189,14 @@ class GuardService : LifecycleService() {
             when (val o = outcome) {
                 is Outcome.Match -> {
                     misses = 0
+                    noFaces = 0
                     delayMs = if (delayMs < n) n else minOf((delayMs * 1.5).toLong(), 2 * n)
                     Stats.update { it.copy(matches = it.matches + 1, lastScore = o.score) }
                     Stats.log("You (score %.2f, light %.0f)".format(o.score, lastLight ?: -1f))
                 }
                 is Outcome.Mismatch -> {
                     misses++
+                    noFaces = 0
                     Stats.update { it.copy(misses = it.misses + 1, lastScore = o.score) }
                     Stats.log("Not you (score %.2f, light %.0f), %d/%d".format(o.score, lastLight ?: -1f, misses, prefs.missesToLock))
                     if (misses >= prefs.missesToLock) {
@@ -201,9 +206,22 @@ class GuardService : LifecycleService() {
                     delayMs = prefs.retrySec * 1000L
                 }
                 is Outcome.NoFace -> {
-                    // Looking away, too dark, phone on a table: not a reason to lock.
                     Stats.update { it.copy(noFace = it.noFace + 1) }
-                    Stats.log("No face (${o.reason}, light %.0f)".format(lastLight ?: -1f))
+                    val light = lastLight ?: -1f
+                    // Low light is the one innocent reason for not seeing a face, so it doesn't count
+                    // (and doesn't reset the count either).
+                    val lowLight = o.reason == "too dark" || light < LIGHT_LOW
+                    val k = prefs.noFaceToLock
+                    if (lowLight || k == 0) {
+                        Stats.log("No face (${o.reason}, light %.0f)%s".format(light, if (lowLight && k > 0) ", low light, not counted" else ""))
+                    } else {
+                        noFaces++
+                        Stats.log("No face (${o.reason}, light %.0f), %d/%d".format(light, noFaces, k))
+                        if (noFaces >= k) {
+                            lock("no face seen $k times")
+                            noFaces = 0
+                        }
+                    }
                     delayMs = n
                 }
                 is Outcome.Skipped -> {
@@ -302,6 +320,7 @@ class GuardService : LifecycleService() {
         private const val POLL_MS = 5000L
         private const val LIGHT_NORMAL = 50f // brightness considered normal light
         private const val LIGHT_DARK = 25f // brightness considered dark
+        private const val LIGHT_LOW = 40f // below this, "no face" isn't counted toward the no-face lock
         private const val LIGHT_DROP_RATIO = 2.5f // must be at least this many times darker
         private const val CHECK_TIMEOUT_MS = 15000L
 

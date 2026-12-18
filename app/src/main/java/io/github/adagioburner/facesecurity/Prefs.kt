@@ -18,6 +18,11 @@ class Prefs(context: Context) {
         get() = sp.getInt("misses_to_lock", 2)
         set(v) = sp.edit().putInt("misses_to_lock", v).apply()
 
+    /** Checks in a row with no face (in usable light) before locking. 0 = never. */
+    var noFaceToLock: Int
+        get() = sp.getInt("no_face_to_lock", 0)
+        set(v) = sp.edit().putInt("no_face_to_lock", v).apply()
+
     /** Cosine similarity at or above which a face counts as yours. */
     var threshold: Float
         get() = sp.getFloat("threshold", 0.45f)

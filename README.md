@@ -20,8 +20,9 @@ won't expect.
   then closes it. Checks only happen while the screen is on and unlocked.
 - **Timing:** after a match it waits N, growing up to 2×N while you keep matching. After an
   unknown face it re-checks in 5 seconds, so M misses lock quickly.
-- **No face in view** (looking away, phone on a table, too dark to judge) doesn't count
-  as a miss. Dim faces are brightened before matching so low light scores closer to normal.
+- **No face in view** doesn't count as a miss. Optionally (off by default) it locks after
+  K checks in a row with no face, ignoring checks in low light (scene below 40/255 or face
+  too dark). Dim faces are brightened before matching so low light scores closer to normal.
 - **Trusted Wi-Fi (optional):** checks pause on Wi-Fi networks you mark as trusted. Android
   only reveals the Wi-Fi name to apps with precise location permission, so the app asks for
   it when you tap "Trust". Without it, everything else works; there's just no pause.
@@ -43,6 +44,7 @@ won't expect.
 |---|---|
 | Check every (N) | 30 s |
 | Lock after unrecognized face (M) | 2 |
+| Lock when no face is seen (K) | Never |
 | Match strictness | 0.45 |
 
 Use **Test recognition** in the app to see your own scores, then set strictness a bit below them.
