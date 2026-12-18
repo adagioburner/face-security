@@ -31,10 +31,6 @@ android {
     buildFeatures {
         compose = true
     }
-    lint {
-        textReport = true
-        textOutput = file("stdout")
-    }
     androidResources {
         noCompress += "tflite"
     }
