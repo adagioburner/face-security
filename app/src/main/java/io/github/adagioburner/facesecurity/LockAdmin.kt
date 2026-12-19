@@ -9,6 +9,19 @@ import android.content.Intent
 /** Device admin with a single policy, "lock the screen", used to lock when a stranger is seen. */
 class LockAdmin : DeviceAdminReceiver() {
 
+    /**
+     * Someone is trying to switch Face Security off in Settings → Device admin apps. With
+     * protection on, lock right away. To remove it yourself, turn protection off in the app first
+     * (the app asks you to unlock), or use its "Turn off and uninstall" button.
+     */
+    override fun onDisableRequested(context: Context, intent: Intent): CharSequence {
+        if (Prefs(context).armed) {
+            Stats.log("Locked: someone tried to remove the lock permission")
+            lockNow(context)
+        }
+        return context.getString(R.string.admin_disable_warning)
+    }
+
     companion object {
         fun component(context: Context) = ComponentName(context, LockAdmin::class.java)
 
