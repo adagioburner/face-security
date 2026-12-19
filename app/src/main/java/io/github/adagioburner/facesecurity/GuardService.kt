@@ -137,6 +137,7 @@ class GuardService : LifecycleService() {
                     lastSignal = withTimeoutOrNull(POLL_MS) { wake.receive() } ?: "poll"
                 }
                 Stats.log("Unlocked (noticed by $lastSignal)")
+                unlockedAt = SystemClock.elapsedRealtime()
                 continue
             }
             val n = prefs.intervalSec * 1000L
@@ -253,7 +254,15 @@ class GuardService : LifecycleService() {
 
     private fun phase(p: String) = Stats.update { it.copy(phase = p) }
 
+    /** When the phone was last unlocked (someone entered the PIN, or face/fingerprint). */
+    private var unlockedAt = 0L
+
     private fun lock(why: String) {
+        // Safety net against lock loops: whoever just unlocked knew the PIN, so give them a moment.
+        if (SystemClock.elapsedRealtime() - unlockedAt < UNLOCK_GRACE_MS) {
+            Stats.log("Would lock ($why), but the phone was unlocked just now; skipping")
+            return
+        }
         Stats.update { it.copy(locks = it.locks + 1) }
         if (LockAdmin.lockNow(this)) {
             Stats.log("Locked: $why")
@@ -340,6 +349,7 @@ class GuardService : LifecycleService() {
         private const val EVENT_SETTINGS = "settings"
         private const val RESUME_CHECK_MS = 3000L
         private const val POLL_MS = 5000L
+        private const val UNLOCK_GRACE_MS = 10_000L
         private const val LIGHT_NORMAL = 50f // brightness considered normal light
         private const val LIGHT_DARK = 25f // brightness considered dark
         private const val LIGHT_LOW = 40f // below this, "no face" isn't counted toward the no-face lock
