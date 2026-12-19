@@ -9,6 +9,7 @@ import android.os.Build
 import android.app.KeyguardManager
 import android.os.Bundle
 import android.os.SystemClock
+import androidx.lifecycle.Lifecycle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -82,31 +83,41 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         if (gateOpen) leftAt = SystemClock.elapsedRealtime()
-        if (lockRequested) stoppedSinceLock = true
     }
 
     /**
      * With protection on, opening the app locks the phone first, so whoever has it must unlock
      * it (PIN, password, or your usual unlock) before they can change settings or turn it off.
      * Once unlocked, the app stays open; after leaving it for more than [GRACE_MS] it locks again.
+     *
+     * It locks at most once per opening: after a lock it only waits for the phone to be unlocked,
+     * so it can never lock again right after you enter your code.
      */
     private fun checkGate() {
         val protectedNow = Prefs(this).armed && LockAdmin.isEnabled(this)
         val km = getSystemService(KeyguardManager::class.java)
+        val now = SystemClock.elapsedRealtime()
+        val lockPending = lockRequestedAt != 0L && now - lockRequestedAt < LOCK_VALID_MS
         when {
             !protectedNow -> gateOpen = true
-            gateOpen && SystemClock.elapsedRealtime() - leftAt < GRACE_MS -> Unit
-            lockRequested && stoppedSinceLock && !km.isKeyguardLocked -> {
-                // Back after our lock actually took effect and the phone was unlocked: it's the owner.
-                lockRequested = false
-                stoppedSinceLock = false
-                gateOpen = true
+            gateOpen && now - leftAt < GRACE_MS -> Unit
+            lockPending -> {
+                if (!km.isKeyguardLocked && now - lockRequestedAt >= MIN_LOCK_MS) {
+                    // We locked, and the phone is unlocked again: it's the owner.
+                    lockRequestedAt = 0L
+                    gateOpen = true
+                } else {
+                    // Still locked, or the lock is just taking effect: wait, never lock again.
+                    gateOpen = false
+                    window.decorView.postDelayed({
+                        if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) checkGate()
+                    }, 1000)
+                }
             }
             else -> {
                 gateOpen = false
-                stoppedSinceLock = false
-                lockRequested = LockAdmin.lockNow(this)
-                if (!lockRequested) gateOpen = true // can't lock (admin off): nothing to protect with
+                if (LockAdmin.lockNow(this)) lockRequestedAt = now
+                else gateOpen = true // can't lock (admin off): nothing to protect with
             }
         }
         if (gateOpen) leftAt = Long.MAX_VALUE
@@ -123,8 +134,9 @@ class MainActivity : ComponentActivity() {
 
         // Kept across activity re-creation within the process.
         private var gateOpen by mutableStateOf(false)
-        private var lockRequested = false
-        private var stoppedSinceLock = false
+        private var lockRequestedAt = 0L
+        private const val MIN_LOCK_MS = 1500L // ignore "unlocked" right after locking, before the lock shows
+        private const val LOCK_VALID_MS = 120_000L // a lock older than this no longer counts for opening
         private var leftAt = Long.MAX_VALUE
 
         fun hasCamera(c: Context) =
