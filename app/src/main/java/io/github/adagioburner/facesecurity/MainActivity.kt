@@ -241,6 +241,7 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onAddAngle: () -> Unit, o
     var misses by remember(key) { mutableIntStateOf(prefs.missesToLock) }
     var threshold by remember(key) { mutableStateOf(prefs.threshold) }
     var noFace by remember(key) { mutableIntStateOf(prefs.noFaceToLock) }
+    var retry by remember(key) { mutableIntStateOf(prefs.retrySec) }
 
     Page {
         Text("Face Security", style = MaterialTheme.typography.headlineSmall)
@@ -269,7 +270,14 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onAddAngle: () -> Unit, o
             "Check every", "$interval s", interval.toFloat(), 10f..120f, steps = 21,
         ) { interval = (it / 5).roundToInt() * 5; prefs.intervalSec = interval }
         Text(
-            "After a match it waits up to twice this long. After a face it doesn't know, it checks again in ${prefs.retrySec} s.",
+            "After a match it waits up to twice this long.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        SettingSlider(
+            "Re-check after unrecognized face", "$retry s", retry.toFloat(), 3f..15f, steps = 11,
+        ) { retry = it.roundToInt(); prefs.retrySec = retry }
+        Text(
+            "Locking takes about (lock count − 1) × this. A shorter re-check lets you use a higher count, so one bad check is less likely to lock you out.",
             style = MaterialTheme.typography.bodySmall,
         )
         SettingSlider(

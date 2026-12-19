@@ -263,6 +263,9 @@ class GuardService : LifecycleService() {
         val lastNoFace = AtomicReference<FaceResult.NoFace?>(null)
         val frames = AtomicInteger(0)
         val light = AtomicReference<Float?>(null)
+        val best = AtomicReference<Pair<FaceResult.Found, Float>?>(null)
+        val found = AtomicInteger(0)
+        val threshold = prefs.threshold
         val analysis: ImageAnalysis = FrameSource.analysis()
         val start = SystemClock.elapsedRealtime()
         analysis.setAnalyzer(worker) { image ->
@@ -280,8 +283,16 @@ class GuardService : LifecycleService() {
                 FaceResult.NoFace("error: ${e.javaClass.simpleName}: ${e.message}")
             }
             when {
-                r is FaceResult.Found -> result.complete(r)
-                t > WARMUP_MS + LOOK_MS -> result.complete(r)
+                r is FaceResult.Found -> {
+                    // Score right away. A match ends the check; otherwise keep looking at a few more
+                    // frames and keep the best score, so one bad frame doesn't count as "not you".
+                    val score = FaceEngine.bestScore(r.embedding, enrolled)
+                    val prev = best.get()
+                    if (prev == null || score > prev.second) best.set(r to score)
+                    if (score >= threshold || found.incrementAndGet() >= MAX_FACE_FRAMES) result.complete(best.get()!!.first)
+                    else if (t > WARMUP_MS + LOOK_MS) result.complete(best.get()!!.first)
+                }
+                t > WARMUP_MS + LOOK_MS -> result.complete(best.get()?.first ?: r)
                 else -> lastNoFace.set(r as FaceResult.NoFace)
             }
         }
@@ -289,11 +300,13 @@ class GuardService : LifecycleService() {
         val outcome = try {
             val provider = FrameSource.bind(this, this, analysis)
             try {
-                val r = withTimeoutOrNull(WARMUP_MS + LOOK_MS + 1500) { result.await() } ?: lastNoFace.get()
+                val r = withTimeoutOrNull(WARMUP_MS + LOOK_MS + 1500) { result.await() }
+                    ?: best.get()?.first ?: lastNoFace.get()
                 when (r) {
                     is FaceResult.Found -> {
-                        val score = withContext(Dispatchers.Default) { FaceEngine.bestScore(r.embedding, enrolled) }
-                        if (score >= prefs.threshold) Outcome.Match(score) else Outcome.Mismatch(score)
+                        val score = best.get()?.second
+                            ?: withContext(Dispatchers.Default) { FaceEngine.bestScore(r.embedding, enrolled) }
+                        if (score >= threshold) Outcome.Match(score) else Outcome.Mismatch(score)
                     }
                     is FaceResult.NoFace -> Outcome.NoFace(r.reason)
                     null -> Outcome.Skipped(if (frames.get() == 0) "camera busy or unavailable" else "timeout")
@@ -331,6 +344,7 @@ class GuardService : LifecycleService() {
 
         private const val WARMUP_MS = 300L // let auto-exposure settle
         private const val LOOK_MS = 1500L
+        private const val MAX_FACE_FRAMES = 3 // frames with a face to score before deciding "not you"
 
         /** Call only while the app is on screen. */
         fun start(context: Context) {
