@@ -6,7 +6,9 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.app.KeyguardManager
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -63,7 +65,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
                 Surface(Modifier.fillMaxSize()) {
-                    App(resumeTick)
+                    if (gateOpen) App(resumeTick) else LockedScreen()
                 }
             }
         }
@@ -74,6 +76,40 @@ class MainActivity : ComponentActivity() {
         resumeTick++
         // Opening the app (or tapping the re-arm notification) is the moment Android lets us start the camera service.
         if (Prefs(this).armed && isReady(this) && !Stats.state.value.running) GuardService.start(this)
+        checkGate()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (gateOpen) leftAt = SystemClock.elapsedRealtime()
+        if (lockRequested) stoppedSinceLock = true
+    }
+
+    /**
+     * With protection on, opening the app locks the phone first, so whoever has it must unlock
+     * it (PIN, password, or your usual unlock) before they can change settings or turn it off.
+     * Once unlocked, the app stays open; after leaving it for more than [GRACE_MS] it locks again.
+     */
+    private fun checkGate() {
+        val protectedNow = Prefs(this).armed && LockAdmin.isEnabled(this)
+        val km = getSystemService(KeyguardManager::class.java)
+        when {
+            !protectedNow -> gateOpen = true
+            gateOpen && SystemClock.elapsedRealtime() - leftAt < GRACE_MS -> Unit
+            lockRequested && stoppedSinceLock && !km.isKeyguardLocked -> {
+                // Back after our lock actually took effect and the phone was unlocked: it's the owner.
+                lockRequested = false
+                stoppedSinceLock = false
+                gateOpen = true
+            }
+            else -> {
+                gateOpen = false
+                stoppedSinceLock = false
+                lockRequested = LockAdmin.lockNow(this)
+                if (!lockRequested) gateOpen = true // can't lock (admin off): nothing to protect with
+            }
+        }
+        if (gateOpen) leftAt = Long.MAX_VALUE
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -83,6 +119,13 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_REARM = "rearm"
+        private const val GRACE_MS = 30_000L
+
+        // Kept across activity re-creation within the process.
+        private var gateOpen by mutableStateOf(false)
+        private var lockRequested = false
+        private var stoppedSinceLock = false
+        private var leftAt = Long.MAX_VALUE
 
         fun hasCamera(c: Context) =
             ContextCompat.checkSelfPermission(c, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
@@ -92,6 +135,14 @@ class MainActivity : ComponentActivity() {
 
         fun isReady(c: Context) =
             hasCamera(c) && FaceStore(c).hasFace() && LockAdmin.isEnabled(c)
+    }
+}
+
+@Composable
+private fun LockedScreen() {
+    Page {
+        Text("Face Security", style = MaterialTheme.typography.headlineSmall)
+        Text("Protection is on. Unlock the phone to open the settings.")
     }
 }
 
