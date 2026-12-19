@@ -38,6 +38,9 @@ won't expect.
   app for more than 30 s, it locks again on the next open.
 - **Removing the lock permission:** with protection on, trying to deactivate Face Security in
   Settings → Device admin apps locks the phone. Turn protection off in the app first.
+- **Trusted earphones (optional):** face checks pause while trusted Bluetooth earphones are
+  connected. If someone takes the phone out of range, the earphones drop and the earphone
+  lock fires. Identified via the audio device list, so no Bluetooth permission.
 - **Locking:** the app is a device admin with a single policy, "lock the screen", and calls
   `DevicePolicyManager.lockNow()`. After that lock, Android usually asks for your PIN or
   password rather than face or fingerprint. A device admin app also can't be uninstalled

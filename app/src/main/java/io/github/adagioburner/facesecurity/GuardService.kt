@@ -89,6 +89,7 @@ class GuardService : LifecycleService() {
             if (prefs.lockOnEarphonesLost && isUnlockedAndOn() && !TrustedWifi.onTrusted(this)) {
                 lock("$name disconnected")
             }
+            settingsChanged()
         }.also { it.start() }
         Stats.update { it.copy(running = true) }
         Stats.log("Protection on")
@@ -116,7 +117,7 @@ class GuardService : LifecycleService() {
     private suspend fun guardLoop() {
         var misses = 0
         var noFaces = 0 // checks in a row with no face, in usable light
-        var pausedOnWifi = false
+        var pausedFor: String? = null
         var prevLight: Float? = null // brightness at the previous check, while continuously unlocked
         var delayMs = prefs.intervalSec * 1000L
         while (true) {
@@ -140,11 +141,12 @@ class GuardService : LifecycleService() {
             }
             val n = prefs.intervalSec * 1000L
             // Decide about trusted Wi-Fi before waiting, so a change shows up right away.
-            val trusted = TrustedWifi.onTrusted(this)
-            if (trusted != pausedOnWifi) {
-                pausedOnWifi = trusted
+            val reason = pauseReason()
+            val trusted = reason != null
+            if (reason != pausedFor) {
+                pausedFor = reason
                 Stats.update { it.copy(paused = trusted) }
-                Stats.log(if (trusted) "Paused: on trusted Wi-Fi" else "Resumed: not on trusted Wi-Fi")
+                Stats.log(if (reason != null) "Paused: $reason" else "Resumed checks")
                 // Check soon after resuming instead of waiting a full interval.
                 if (!trusted) delayMs = minOf(delayMs, RESUME_CHECK_MS)
             }
@@ -153,7 +155,7 @@ class GuardService : LifecycleService() {
                 noFaces = 0
                 prevLight = null
                 delayMs = n
-                phase("paused on trusted Wi-Fi")
+                phase("paused, $reason")
                 // Re-check the network every interval, or right away when settings change.
                 withTimeoutOrNull(n) { wake.receive() }
                 continue
@@ -167,7 +169,7 @@ class GuardService : LifecycleService() {
                 continue
             }
             if (!isUnlockedAndOn()) continue
-            if (TrustedWifi.onTrusted(this)) continue
+            if (pauseReason() != null) continue
 
             phase("checking")
             val outcome = withTimeoutOrNull(CHECK_TIMEOUT_MS) { check() } ?: Outcome.Skipped("check took too long")
@@ -241,6 +243,13 @@ class GuardService : LifecycleService() {
     /** A drop from normal light to near darkness between two checks. */
     private fun suddenDark(before: Float?, now: Float?): Boolean =
         before != null && now != null && before >= LIGHT_NORMAL && now <= LIGHT_DARK && now * LIGHT_DROP_RATIO <= before
+
+    /** Why checks are paused right now (trusted Wi-Fi or earphones), or null if they aren't. */
+    private fun pauseReason(): String? {
+        if (TrustedWifi.onTrusted(this)) return "on trusted Wi-Fi"
+        TrustedEarphones.connectedTrusted(this)?.let { return "trusted earphones connected (${it.name})" }
+        return null
+    }
 
     private fun phase(p: String) = Stats.update { it.copy(phase = p) }
 

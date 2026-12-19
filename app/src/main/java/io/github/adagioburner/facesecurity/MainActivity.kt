@@ -392,6 +392,8 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onAddAngle: () -> Unit, o
 
         TrustedWifiSection(key)
 
+        TrustedEarphonesSection(key)
+
         val samples = remember(key) { FaceStore(context).load().size }
         Text("Your face", style = MaterialTheme.typography.titleMedium)
         Text(
@@ -508,4 +510,33 @@ private fun TrustedWifiSection(key: Int) {
         }) { Text(if (current != null) "Trust \"$current\"" else "Trust current Wi-Fi") }
     }
     message?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+}
+
+@Composable
+private fun TrustedEarphonesSection(key: Int) {
+    val context = LocalContext.current
+    var tick by remember { mutableIntStateOf(0) }
+    val trusted = remember(key, tick) { TrustedEarphones.list(context) }
+    val connected = remember(key, tick) { TrustedEarphones.connected(context) }
+    val connectedAddresses = connected.map { it.address }.toSet()
+
+    Text("Trusted earphones", style = MaterialTheme.typography.titleMedium)
+    Text(
+        "Optional. Face checks pause while these earphones are connected. If someone walks off with the phone, " +
+            "the earphones drop and \"Lock when earphones disconnect\" locks it, so keep that switch on.",
+        style = MaterialTheme.typography.bodySmall,
+    )
+    trusted.forEach { e ->
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(e.name + if (e.address in connectedAddresses) "  (connected)" else "", Modifier.weight(1f))
+            OutlinedButton(onClick = { TrustedEarphones.remove(context, e); tick++ }) { Text("Remove") }
+        }
+    }
+    val trustedAddresses = trusted.map { it.address }.toSet()
+    connected.filter { it.address !in trustedAddresses }.forEach { e ->
+        OutlinedButton(onClick = { TrustedEarphones.add(context, e); tick++ }) { Text("Trust \"${e.name}\"") }
+    }
+    if (connected.isEmpty() && trusted.isEmpty()) {
+        Text("Connect your earphones to add them here.", style = MaterialTheme.typography.bodySmall)
+    }
 }
