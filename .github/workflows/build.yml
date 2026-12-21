@@ -8,6 +8,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       # This repository uses SHA-256 object IDs, which actions/checkout can't fetch, so check out by hand.
       - name: Checkout
@@ -50,6 +52,19 @@ jobs:
           SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
           SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
         run: ./gradlew --no-daemon assembleRelease
+      - name: Publish APK to the "latest" release
+        if: env.SIGNING_STORE_FILE != '' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk face-security.apk
+          if gh release view latest -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload latest face-security.apk --clobber -R "$GITHUB_REPOSITORY"
+          else
+            gh release create latest face-security.apk -R "$GITHUB_REPOSITORY" --prerelease \
+              --title "Latest build" --notes "Signed APK from the newest build. Updated on every push." \
+              --target "$GITHUB_SHA"
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
