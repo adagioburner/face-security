@@ -25,6 +25,7 @@ import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -284,18 +285,27 @@ class GuardService : LifecycleService() {
         val best = AtomicReference<Pair<FaceResult.Found, Float>?>(null)
         val found = AtomicInteger(0)
         val threshold = prefs.threshold
+        val settleUntil = AtomicLong(0)
+        val lookUntil = AtomicLong(WARMUP_MS + LOOK_MS)
         val analysis: ImageAnalysis = FrameSource.analysis()
         val start = SystemClock.elapsedRealtime()
         analysis.setAnalyzer(worker) { image ->
             val t = SystemClock.elapsedRealtime() - start
-            if (result.isCompleted || t < WARMUP_MS) {
+            if (result.isCompleted || t < WARMUP_MS || t < settleUntil.get()) {
                 image.close()
                 return@setAnalyzer
             }
             frames.incrementAndGet()
             val r = try {
                 val frame = FrameSource.toUprightBitmap(image)
-                light.set(FrameSource.brightness(frame))
+                val b = FrameSource.brightness(frame)
+                light.set(b)
+                if (FrameSource.adjustExposure(b)) {
+                    // Dim: exposure raised. Give the camera time to settle, and look a bit longer.
+                    settleUntil.set(t + SETTLE_MS)
+                    lookUntil.set(maxOf(lookUntil.get(), t + SETTLE_MS + LOOK_AFTER_SETTLE_MS))
+                    return@setAnalyzer
+                }
                 engine.analyze(frame)
             } catch (e: Throwable) {
                 FaceResult.NoFace("error: ${e.javaClass.simpleName}: ${e.message}")
@@ -308,9 +318,9 @@ class GuardService : LifecycleService() {
                     val prev = best.get()
                     if (prev == null || score > prev.second) best.set(r to score)
                     if (score >= threshold || found.incrementAndGet() >= MAX_FACE_FRAMES) result.complete(best.get()!!.first)
-                    else if (t > WARMUP_MS + LOOK_MS) result.complete(best.get()!!.first)
+                    else if (t > lookUntil.get()) result.complete(best.get()!!.first)
                 }
-                t > WARMUP_MS + LOOK_MS -> result.complete(best.get()?.first ?: r)
+                t > lookUntil.get() -> result.complete(best.get()?.first ?: r)
                 else -> lastNoFace.set(r as FaceResult.NoFace)
             }
         }
@@ -318,7 +328,7 @@ class GuardService : LifecycleService() {
         val outcome = try {
             val provider = FrameSource.bind(this, this, analysis)
             try {
-                val r = withTimeoutOrNull(WARMUP_MS + LOOK_MS + 1500) { result.await() }
+                val r = withTimeoutOrNull(WARMUP_MS + LOOK_MS + SETTLE_MS + LOOK_AFTER_SETTLE_MS + 1500) { result.await() }
                     ?: best.get()?.first ?: lastNoFace.get()
                 when (r) {
                     is FaceResult.Found -> {
@@ -363,6 +373,8 @@ class GuardService : LifecycleService() {
 
         private const val WARMUP_MS = 300L // let auto-exposure settle
         private const val LOOK_MS = 1500L
+        private const val SETTLE_MS = 700L // after raising exposure in dim light
+        private const val LOOK_AFTER_SETTLE_MS = 1000L
         private const val MAX_FACE_FRAMES = 3 // frames with a face to score before deciding "not you"
 
         /** Call only while the app is on screen. */

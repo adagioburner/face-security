@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.util.Size
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
@@ -38,6 +39,7 @@ object FrameSource {
         val provider = ProcessCameraProvider.getInstance(context).await()
         provider.unbindAll()
         val camera = provider.bindToLifecycle(owner, CameraSelector.DEFAULT_FRONT_CAMERA, *useCases)
+        boundCamera = camera
         // Zoom out as far as the camera allows, for a wider view (e.g. phone lying on a desk).
         val minZoom = camera.cameraInfo.zoomState.value?.minZoomRatio ?: 1f
         if (minZoom < 1f) camera.cameraControl.setZoomRatio(minZoom)
@@ -45,6 +47,32 @@ object FrameSource {
         else "This camera doesn't allow zooming out (minimum 1.0x)"
         return provider
     }
+
+    @Volatile
+    private var boundCamera: Camera? = null
+
+    /**
+     * Raise exposure when the scene is dim, so the sensor gathers more real light (less noise
+     * than brightening afterwards), and set it back to normal when it's bright again.
+     * Returns true if exposure changed, meaning the next frames need a moment to settle.
+     */
+    fun adjustExposure(brightness: Float): Boolean {
+        val camera = boundCamera ?: return false
+        val state = camera.cameraInfo.exposureState
+        if (!state.isExposureCompensationSupported) return false
+        val current = state.exposureCompensationIndex
+        val max = state.exposureCompensationRange.upper
+        val target = when {
+            brightness < DIM_LIGHT && current < max -> max
+            brightness > BRIGHT_LIGHT && current > 0 -> 0
+            else -> return false
+        }
+        camera.cameraControl.setExposureCompensationIndex(target)
+        return true
+    }
+
+    private const val DIM_LIGHT = 45f
+    private const val BRIGHT_LIGHT = 110f
 
     /** Average brightness of the whole frame, 0 (black) to 255 (white). */
     fun brightness(frame: Bitmap): Float {

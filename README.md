@@ -22,7 +22,9 @@ won't expect.
   unknown face it re-checks in 5 seconds, so M misses lock quickly.
 - **No face in view** doesn't count as a miss. Optionally (off by default) it locks after
   K checks in a row with no face, ignoring checks in low light (scene below 40/255 or face
-  too dark). Dim faces are brightened before matching so low light scores closer to normal.
+  too dark). In dim light the camera raises exposure and waits a moment for it to settle, and every
+  face's contrast is stretched to the full range before matching, so dim faces look closer
+  to well-lit ones.
 - **Trusted Wi-Fi (optional):** checks pause on Wi-Fi networks you mark as trusted. Android
   only reveals the Wi-Fi name to apps with precise location permission, so the app asks for
   it when you tap "Trust". Without it, everything else works; there's just no pause.

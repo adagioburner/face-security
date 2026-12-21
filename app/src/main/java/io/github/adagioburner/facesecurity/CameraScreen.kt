@@ -87,7 +87,10 @@ fun CameraScreen(mode: CameraMode, adding: Boolean = false, onFinished: (List<Fl
                 return@setAnalyzer
             }
             val r = try {
-                engine.analyze(FrameSource.toUprightBitmap(image))
+                val frame = FrameSource.toUprightBitmap(image)
+                // Same dim-light exposure boost as the background checks, so samples match.
+                FrameSource.adjustExposure(FrameSource.brightness(frame))
+                engine.analyze(frame)
             } catch (e: Throwable) {
                 FaceResult.NoFace("error: ${e.javaClass.simpleName}: ${e.message}")
             }

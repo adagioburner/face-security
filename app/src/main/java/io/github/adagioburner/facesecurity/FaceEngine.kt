@@ -103,19 +103,39 @@ class FaceEngine(context: Context) : Closeable {
         }
     }
 
+    private fun percentile(hist: IntArray, total: Int, q: Float): Int {
+        val target = (total * q).toInt()
+        var acc = 0
+        for (v in 0..255) {
+            acc += hist[v]
+            if (acc > target) return v
+        }
+        return 255
+    }
+
     private fun meanLuma(px: IntArray): Float {
         var sum = 0L
         for (c in px) sum += (299 * ((c shr 16) and 0xFF) + 587 * ((c shr 8) and 0xFF) + 114 * (c and 0xFF)) / 1000
         return sum.toFloat() / px.size
     }
 
-    private fun embed(px: IntArray, brightness: Float): FloatArray {
-        // Brighten dim faces toward a normal exposure so low light scores closer to good light.
-        val gain = (TARGET_BRIGHTNESS / brightness).coerceIn(1f, MAX_GAIN)
+    private fun embed(px: IntArray, @Suppress("UNUSED_PARAMETER") brightness: Float): FloatArray {
+        // Even out contrast: stretch the face's own darkest..brightest range (ignoring the extreme
+        // 2% at each end) to the full range. Dim, flat faces then look much like well-lit ones,
+        // and every face, registered or checked, goes through the same step.
+        val hist = IntArray(256)
+        for (i in px.indices) {
+            val c = px[i]
+            val y = (299 * ((c shr 16) and 0xFF) + 587 * ((c shr 8) and 0xFF) + 114 * (c and 0xFF)) / 1000
+            hist[y]++
+        }
+        val lo = percentile(hist, px.size, 0.02f)
+        val hi = percentile(hist, px.size, 0.98f)
+        val scale = (255f / maxOf(hi - lo, 1)).coerceAtMost(MAX_STRETCH)
         input.rewind()
         // NCHW, RGB in [0, 1]
         for (shift in intArrayOf(16, 8, 0)) {
-            for (c in px) input.putFloat((((c shr shift) and 0xFF) * gain / 255f).coerceAtMost(1f))
+            for (c in px) input.putFloat(((((c shr shift) and 0xFF) - lo) * scale / 255f).coerceIn(0f, 1f))
         }
         input.rewind()
         // The model compares two images; we pass the same one twice and use row 0.
@@ -136,8 +156,7 @@ class FaceEngine(context: Context) : Closeable {
         const val MAX_YAW = 35f
         const val MAX_PITCH = 30f
         const val MIN_BRIGHTNESS = 20f // mean luma 0-255; darker faces can't be judged
-        const val TARGET_BRIGHTNESS = 115f
-        const val MAX_GAIN = 4f
+        const val MAX_STRETCH = 5f // don't amplify very flat (noisy) faces more than this
 
         /** Standard ArcFace 5-point layout for a 112x112 crop. */
         val TEMPLATE = listOf(
