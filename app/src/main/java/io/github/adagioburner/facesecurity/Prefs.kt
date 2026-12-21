@@ -28,6 +28,11 @@ class Prefs(context: Context) {
         get() = sp.getFloat("threshold", 0.45f)
         set(v) = sp.edit().putFloat("threshold", v).apply()
 
+    /** Strictness used when the picture is very dim (light below 25). Never stricter than [threshold]. */
+    var dimThreshold: Float
+        get() = sp.getFloat("dim_threshold", 0.30f)
+        set(v) = sp.edit().putFloat("dim_threshold", v).apply()
+
     /** Lock when Bluetooth earphones disconnect while the phone is unlocked. */
     var lockOnEarphonesLost: Boolean
         get() = sp.getBoolean("lock_on_earphones_lost", true)

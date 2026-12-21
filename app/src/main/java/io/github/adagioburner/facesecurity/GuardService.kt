@@ -196,13 +196,13 @@ class GuardService : LifecycleService() {
                     noFaces = 0
                     delayMs = if (delayMs < n) n else minOf((delayMs * 1.5).toLong(), 2 * n)
                     Stats.update { it.copy(matches = it.matches + 1, lastScore = o.score) }
-                    Stats.log("You (score %.2f, light %.0f)".format(o.score, lastLight ?: -1f))
+                    Stats.log("You (score %.2f, light %.0f%s)".format(o.score, lastLight ?: -1f, dimTag()))
                 }
                 is Outcome.Mismatch -> {
                     misses++
                     noFaces = 0
                     Stats.update { it.copy(misses = it.misses + 1, lastScore = o.score) }
-                    Stats.log("Not you (score %.2f, light %.0f), %d/%d".format(o.score, lastLight ?: -1f, misses, prefs.missesToLock))
+                    Stats.log("Not you (score %.2f, light %.0f%s), %d/%d".format(o.score, lastLight ?: -1f, dimTag(), misses, prefs.missesToLock))
                     if (misses >= prefs.missesToLock) {
                         lock("unrecognized face")
                         misses = 0
@@ -253,6 +253,8 @@ class GuardService : LifecycleService() {
         return null
     }
 
+    private fun dimTag() = lastLight?.let { if (it < DIM_CUTOFF) ", dim" else "" } ?: ""
+
     private fun phase(p: String) = Stats.update { it.copy(phase = p) }
 
     /** When the phone was last unlocked (someone entered the PIN, or face/fingerprint). */
@@ -284,7 +286,10 @@ class GuardService : LifecycleService() {
         val light = AtomicReference<Float?>(null)
         val best = AtomicReference<Pair<FaceResult.Found, Float>?>(null)
         val found = AtomicInteger(0)
-        val threshold = prefs.threshold
+        val normalThreshold = prefs.threshold
+        val dimThreshold = minOf(prefs.dimThreshold, normalThreshold)
+        // Very dim pictures are grainy and score lower even for you, so they get their own strictness.
+        fun thresholdFor(light: Float?) = if (light != null && light < DIM_CUTOFF) dimThreshold else normalThreshold
         val settleUntil = AtomicLong(0)
         val lookUntil = AtomicLong(WARMUP_MS + LOOK_MS)
         val analysis: ImageAnalysis = FrameSource.analysis()
@@ -317,7 +322,7 @@ class GuardService : LifecycleService() {
                     val score = FaceEngine.bestScore(r.embedding, enrolled)
                     val prev = best.get()
                     if (prev == null || score > prev.second) best.set(r to score)
-                    if (score >= threshold || found.incrementAndGet() >= MAX_FACE_FRAMES) result.complete(best.get()!!.first)
+                    if (score >= thresholdFor(light.get()) || found.incrementAndGet() >= MAX_FACE_FRAMES) result.complete(best.get()!!.first)
                     else if (t > lookUntil.get()) result.complete(best.get()!!.first)
                 }
                 t > lookUntil.get() -> result.complete(best.get()?.first ?: r)
@@ -334,7 +339,7 @@ class GuardService : LifecycleService() {
                     is FaceResult.Found -> {
                         val score = best.get()?.second
                             ?: withContext(Dispatchers.Default) { FaceEngine.bestScore(r.embedding, enrolled) }
-                        if (score >= threshold) Outcome.Match(score) else Outcome.Mismatch(score)
+                        if (score >= thresholdFor(light.get())) Outcome.Match(score) else Outcome.Mismatch(score)
                     }
                     is FaceResult.NoFace -> Outcome.NoFace(r.reason)
                     null -> Outcome.Skipped(if (frames.get() == 0) "camera busy or unavailable" else "timeout")
@@ -362,6 +367,7 @@ class GuardService : LifecycleService() {
         private const val UNLOCK_GRACE_MS = 10_000L
         private const val LIGHT_NORMAL = 50f // brightness considered normal light
         private const val LIGHT_DARK = 25f // brightness considered dark
+        private const val DIM_CUTOFF = 25f // below this light level, the dim-light strictness applies
         private const val LIGHT_LOW = 40f // below this, "no face" isn't counted toward the no-face lock
         private const val LIGHT_DROP_RATIO = 2.5f // must be at least this many times darker
         private const val CHECK_TIMEOUT_MS = 15000L

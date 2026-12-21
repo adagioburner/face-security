@@ -305,6 +305,7 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onAddAngle: () -> Unit, o
     var threshold by remember(key) { mutableStateOf(prefs.threshold) }
     var noFace by remember(key) { mutableIntStateOf(prefs.noFaceToLock) }
     var retry by remember(key) { mutableIntStateOf(prefs.retrySec) }
+    var dimThreshold by remember(key) { mutableStateOf(prefs.dimThreshold) }
 
     Page {
         Text("Face Security", style = MaterialTheme.typography.headlineSmall)
@@ -357,7 +358,15 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onAddAngle: () -> Unit, o
             "Match strictness", "%.2f".format(threshold), threshold, 0.25f..0.75f, steps = 9,
         ) { threshold = (it * 20).roundToInt() / 20f; prefs.threshold = threshold }
         Text(
-            "Higher is stricter. Use \"Test recognition\" to see your scores, including in dim light, and set this a bit below the lowest one you see. A face too dark to judge is skipped, not counted.",
+            "Higher is stricter. Use \"Test recognition\" to see your scores and set this a bit below your usual one. A face too dark to judge is skipped, not counted.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        SettingSlider(
+            "Match strictness in dim light", "%.2f".format(dimThreshold), dimThreshold, 0.15f..0.75f, steps = 11,
+        ) { dimThreshold = (it * 20).roundToInt() / 20f; prefs.dimThreshold = dimThreshold }
+        Text(
+            "Used when the picture is very dim (light below 25 in the log, marked \"dim\"). Grainy pictures score lower " +
+                "even for you, so set this a bit below your dim-light scores. It's never stricter than the normal setting.",
             style = MaterialTheme.typography.bodySmall,
         )
 
