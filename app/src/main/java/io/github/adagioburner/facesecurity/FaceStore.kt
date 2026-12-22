@@ -5,10 +5,9 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
 
-/** The owner's enrolled face embeddings, kept in the app's private storage. */
-class FaceStore(context: Context) {
-    // v3: contrast-stretched faces; faces registered with older builds must be registered again.
-    private val file = File(context.applicationContext.noBackupFilesDir, "owner_face_v3.bin")
+/** The owner's enrolled face embeddings, kept in [file] in the app's private storage. */
+class FaceStore(private val file: File) {
+    constructor(context: Context) : this(File(context.applicationContext.noBackupFilesDir, FILE_NAME))
 
     fun hasFace(): Boolean = file.exists() && load().isNotEmpty()
 
@@ -36,6 +35,9 @@ class FaceStore(context: Context) {
     }
 
     companion object {
+        // v3: contrast-stretched faces; faces registered with older builds must be registered again.
+        const val FILE_NAME = "owner_face_v3.bin"
+
         /** Upper limit on stored samples (6 per registration, so 8 angles). */
         const val MAX_SAMPLES = 48
     }
