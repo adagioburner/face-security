@@ -186,6 +186,9 @@ class GuardService : LifecycleService() {
 
             phase("checking")
             val outcome = withTimeoutOrNull(CHECK_TIMEOUT_MS) { check() } ?: Outcome.Skipped("check took too long")
+            // One of the app's camera screens opened during the check and took the camera, so the
+            // check saw only part of what it should. Drop it; the pause above takes over.
+            if (appHasCamera) continue
             // Sudden darkness: normal light at the previous check, near-dark now, the screen
             // stayed unlocked in between, and the face wasn't confirmed. Lock right away.
             if (outcome !is Outcome.Skipped) {
@@ -257,8 +260,9 @@ class GuardService : LifecycleService() {
     private fun suddenDark(before: Float?, now: Float?): Boolean =
         before != null && now != null && before >= LIGHT_NORMAL && now <= LIGHT_DARK && now * LIGHT_DROP_RATIO <= before
 
-    /** Why checks are paused right now (trusted Wi-Fi or earphones), or null if they aren't. */
+    /** Why checks are paused right now (the app's own camera screen, trusted Wi-Fi or earphones), or null if they aren't. */
     private fun pauseReason(): String? {
+        if (appHasCamera) return "the app is using the camera"
         if (TrustedWifi.onTrusted(this)) return "on trusted Wi-Fi"
         TrustedEarphones.connectedTrusted(this)?.let { return "trusted earphones connected (${it.name})" }
         return null
@@ -342,7 +346,11 @@ class GuardService : LifecycleService() {
         }
 
         val outcome = try {
-            val provider = FrameSource.bind(this, this, analysis)
+            val provider = FrameSource.provider(this)
+            // This runs on the main thread, like the app's screens, and nothing suspends between
+            // this test and the bind. So a camera screen can't open in between and lose its camera.
+            if (appHasCamera) return Outcome.Skipped("the app is using the camera")
+            FrameSource.bind(provider, this, analysis)
             try {
                 val r = withTimeoutOrNull(WARMUP_MS + LOOK_MS + SETTLE_MS + LOOK_AFTER_SETTLE_MS + 1500) { result.await() }
                     ?: best.get()?.first ?: lastNoFace.get()
@@ -386,6 +394,16 @@ class GuardService : LifecycleService() {
 
         /** Tell a running service that settings (like trusted Wi-Fi) changed. */
         fun settingsChanged() {
+            wake.trySend(EVENT_SETTINGS)
+        }
+
+        /** True while one of the app's own camera screens is open. Checks wait, protection stays on. */
+        @Volatile
+        private var appHasCamera = false
+
+        /** Called by the app when one of its camera screens opens or closes. */
+        fun setAppHasCamera(on: Boolean) {
+            appHasCamera = on
             wake.trySend(EVENT_SETTINGS)
         }
 

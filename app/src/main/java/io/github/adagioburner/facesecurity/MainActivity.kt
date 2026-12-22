@@ -10,6 +10,8 @@ import android.app.KeyguardManager
 import android.os.Bundle
 import android.os.SystemClock
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -39,6 +41,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -76,7 +79,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         resumeTick++
         // Opening the app (or tapping the re-arm notification) is the moment Android lets us start the camera service.
-        if (Prefs(this).armed && isReady(this) && !Stats.state.value.running) GuardService.start(this)
+        startGuardIfNeeded(this)
         checkGate()
     }
 
@@ -147,6 +150,11 @@ class MainActivity : ComponentActivity() {
 
         fun isReady(c: Context) =
             hasCamera(c) && FaceStore(c).hasFace() && LockAdmin.isEnabled(c)
+
+        /** Starts protection if it is switched on, set up and not running yet. Call while the app is on screen. */
+        fun startGuardIfNeeded(c: Context) {
+            if (Prefs(c).armed && isReady(c) && !Stats.state.value.running) GuardService.start(c)
+        }
     }
 }
 
@@ -158,18 +166,28 @@ private fun LockedScreen() {
     }
 }
 
-private enum class Screen { Home, Enroll, AddAngle, Test }
-
 @Composable
 private fun App(resumeTick: Int) {
     val context = LocalContext.current
-    var screen by remember { mutableStateOf(Screen.Home) }
+    val screens = remember { AppScreens(GuardService::setAppHasCamera) }
     var tick by remember { mutableIntStateOf(0) }
 
-    when (screen) {
+    // A camera screen ends when the app leaves the foreground or this part of the UI goes away,
+    // so the background checks get the camera back.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_STOP) screens.appStopped() }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            screens.close()
+        }
+    }
+
+    when (val screen = screens.screen) {
         Screen.Enroll, Screen.AddAngle -> {
             val adding = screen == Screen.AddAngle
-            BackHandler { screen = Screen.Home }
+            BackHandler { screens.close() }
             CameraScreen(
                 mode = CameraMode.Enroll,
                 adding = adding,
@@ -180,32 +198,26 @@ private fun App(resumeTick: Int) {
                         store.save(if (adding) (store.load() + samples).takeLast(FaceStore.MAX_SAMPLES) else samples)
                     }
                     tick++
-                    screen = Screen.Home
-                    if (Prefs(context).armed && MainActivity.isReady(context)) GuardService.start(context)
+                    screens.close()
+                    // After the first registration protection can start. Otherwise it is already running.
+                    MainActivity.startGuardIfNeeded(context)
                 },
             )
         }
         Screen.Test -> {
-            BackHandler { screen = Screen.Home }
-            CameraScreen(mode = CameraMode.Test, onFinished = {
-                screen = Screen.Home
-                if (Prefs(context).armed && MainActivity.isReady(context)) GuardService.start(context)
-            })
+            BackHandler { screens.close() }
+            CameraScreen(mode = CameraMode.Test, onFinished = { screens.close() })
         }
         Screen.Home -> {
             // Read both ticks so state is re-read after resume or enrollment.
             val key = resumeTick + tick
             val ready = remember(key) { MainActivity.isReady(context) }
-            val openCamera = { s: Screen ->
-                GuardService.stop(context) // free the camera
-                screen = s
-            }
-            if (!ready) SetupScreen(key, onEnroll = { openCamera(Screen.Enroll) })
+            if (!ready) SetupScreen(key, onEnroll = { screens.open(Screen.Enroll) })
             else HomeScreen(
                 key,
-                onEnroll = { openCamera(Screen.Enroll) },
-                onAddAngle = { openCamera(Screen.AddAngle) },
-                onTest = { openCamera(Screen.Test) },
+                onEnroll = { screens.open(Screen.Enroll) },
+                onAddAngle = { screens.open(Screen.AddAngle) },
+                onTest = { screens.open(Screen.Test) },
             )
         }
     }

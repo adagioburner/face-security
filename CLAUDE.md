@@ -11,7 +11,8 @@ app has no internet permission.
   - `GuardService.kt`: the foreground service with the check loop and the rules for locking.
   - `FaceEngine.kt`: finds, aligns and embeds a face. `FaceMath.kt` holds its arithmetic.
   - `FaceStore.kt`: the registered face samples on disk.
-  - `MainActivity.kt` and `CameraScreen.kt`: the screens.
+  - `MainActivity.kt` and `CameraScreen.kt`: the screens. `AppScreens.kt` decides which one shows
+    and whether the app or the background checks have the camera.
 - `app/src/test/` holds the unit tests (JUnit 4). They run on the JVM and need no phone.
 - `.github/workflows/build.yml` is CI. `.github/scripts/check-apk.sh` holds its checks of a built APK.
 
