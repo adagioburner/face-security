@@ -13,7 +13,7 @@ app has no internet permission.
   - `FaceStore.kt`: the registered face samples on disk.
   - `MainActivity.kt` and `CameraScreen.kt`: the screens.
 - `app/src/test/` holds the unit tests (JUnit 4). They run on the JVM and need no phone.
-- `.github/workflows/build.yml` is CI.
+- `.github/workflows/build.yml` is CI. `.github/scripts/check-apk.sh` holds its checks of a built APK.
 
 ## Commands
 
@@ -39,9 +39,11 @@ They need JDK 17 or newer and the Android SDK (platform 35) with `ANDROID_HOME` 
 
 ## Releases
 
-- Merging to `main` builds, signs and publishes `face-security.apk` to the `latest` release.
-  Nothing else publishes.
-- CI sets the version, `0.3.<run number> (<commit>)`. Don't set it by hand.
+- A build of `main`, after a merge or started by hand, signs `face-security.apk` and publishes it
+  to the `latest` release. Builds of other branches and of pull requests don't publish.
+- CI sets the version, `0.3.<run number> (<commit>)`. Don't set it by hand. Don't rename
+  `.github/workflows/build.yml` either: the run number would restart at 1 (see `versionCodeOffset`
+  in `app/build.gradle.kts`).
 - The signing key lives only in the repository's secrets. Never commit a keystore, a password or
   `keystore.properties`.
 

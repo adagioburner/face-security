@@ -1,6 +1,7 @@
 // Maven Central limits how much shared build machines may download and answers "429 Too Many
 // Requests" beyond that, which fails the build. Google's copy of Maven Central is asked first, so
-// most requests never reach Maven Central. Anything the copy lacks still comes from there.
+// most requests never reach Maven Central. What the copy answers "not found" for still comes from
+// Maven Central. If the copy itself is down or broken, the build fails.
 pluginManagement {
     repositories {
         google()

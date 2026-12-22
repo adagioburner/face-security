@@ -18,6 +18,9 @@ class FaceMathTest {
         if (i % 2 == 0) m[0] * x + m[1] * y + m[2] else m[3] * x + m[4] * y + m[5]
     }
 
+    private fun squaredDistance(a: FloatArray, b: FloatArray): Double =
+        a.indices.sumOf { ((a[it] - b[it]) * (a[it] - b[it])).toDouble() }
+
     /** Turns flat points by [degrees], scales them by [scale], then shifts them by ([tx], [ty]). */
     private fun transform(pts: FloatArray, degrees: Double, scale: Double, tx: Double, ty: Double): FloatArray {
         val c = scale * cos(Math.toRadians(degrees))
@@ -81,15 +84,36 @@ class FaceMathTest {
 
     @Test
     fun `similarity finds the closest fit when the points do not match exactly`() {
-        // Move one landmark: no turn, scale and shift fits all five, so the rest must stay close.
-        val src = FaceMath.TEMPLATE.copyOf().also { it[4] += 3f }
-        val fitted = apply(FaceMath.similarity(src, FaceMath.TEMPLATE), src)
-        for (i in fitted.indices) assertEquals(FaceMath.TEMPLATE[i], fitted[i], 3f)
+        // Real landmarks never sit exactly on the template: here each one is off by a few pixels,
+        // so no turn, scale and shift fits all five. The answer must be the one with the smallest
+        // total squared distance, which means that nudging any of its four numbers makes it worse.
+        val jitter = floatArrayOf(2.5f, -1.5f, -3f, 2f, 1f, 3.5f, -2f, -2.5f, 3f, 1.5f)
+        val turned = transform(FaceMath.TEMPLATE, degrees = 12.0, scale = 2.8, tx = 300.0, ty = 190.0)
+        val src = FloatArray(10) { turned[it] + jitter[it] }
+        val m = FaceMath.similarity(src, FaceMath.TEMPLATE)
+        val best = squaredDistance(apply(m, src), FaceMath.TEMPLATE)
+
+        assertTrue("the fit should be close: $best", best < 12.0)
+        for ((index, step) in listOf(0 to 0.002f, 3 to 0.002f, 2 to 0.5f, 5 to 0.5f)) {
+            for (sign in listOf(-1f, 1f)) {
+                val nudged = m.copyOf()
+                nudged[index] += sign * step
+                if (index == 0) nudged[4] += sign * step // the two scale-and-turn pairs move together
+                if (index == 3) nudged[1] -= sign * step
+                val worse = squaredDistance(apply(nudged, src), FaceMath.TEMPLATE)
+                assertTrue("nudging value $index by ${sign * step} gave $worse, below $best", worse > best)
+            }
+        }
     }
 
     @Test(expected = IllegalArgumentException::class)
     fun `similarity rejects point lists of different length`() {
         FaceMath.similarity(FloatArray(10), FloatArray(8))
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun `similarity rejects a point list with a coordinate missing`() {
+        FaceMath.similarity(FloatArray(9), FloatArray(9))
     }
 
     @Test
@@ -114,6 +138,16 @@ class FaceMathTest {
         assertEquals(10, FaceMath.percentile(hist, 100, 0.02f))
         assertEquals(200, FaceMath.percentile(hist, 100, 0.5f))
         assertEquals(200, FaceMath.percentile(hist, 100, 0.98f))
+    }
+
+    @Test
+    fun `percentile cuts a 112 by 112 face at exactly 2 and 98 percent of its pixels, rounded down`() {
+        val total = 112 * 112 // 12544 pixels: 2% is 250.88 and 98% is 12293.12
+        fun darkPixels(count: Int) = IntArray(256).also { it[0] = count; it[100] = total - count }
+        assertEquals(100, FaceMath.percentile(darkPixels(250), total, 0.02f))
+        assertEquals(0, FaceMath.percentile(darkPixels(251), total, 0.02f))
+        assertEquals(100, FaceMath.percentile(darkPixels(12293), total, 0.98f))
+        assertEquals(0, FaceMath.percentile(darkPixels(12294), total, 0.98f))
     }
 
     @Test

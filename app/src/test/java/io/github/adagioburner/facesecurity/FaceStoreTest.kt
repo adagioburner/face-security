@@ -68,6 +68,24 @@ class FaceStoreTest {
         assertFalse(store.hasFace())
     }
 
+    // The app can't yet tell the owner that the file is damaged; until it can, a damaged file must
+    // at least not crash the service that reads it.
+    @Test
+    fun `a file cut off part way loads as no face`() {
+        val store = store()
+        store.save(samples)
+        val file = File(dir.root, FaceStore.FILE_NAME)
+        file.writeBytes(file.readBytes().copyOf(file.length().toInt() - 5))
+        assertTrue(store.load().isEmpty())
+        assertFalse(store.hasFace())
+    }
+
+    @Test
+    fun `an empty file loads as no face`() {
+        File(dir.root, FaceStore.FILE_NAME).writeBytes(ByteArray(0))
+        assertTrue(store().load().isEmpty())
+    }
+
     @Test
     fun `clear removes the face`() {
         val store = store()
