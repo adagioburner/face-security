@@ -397,6 +397,19 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onAddAngle: () -> Unit, o
             Switch(checked = earphones, onCheckedChange = { earphones = it; prefs.lockOnEarphonesLost = it })
         }
 
+        var skipDark by remember(key) { mutableStateOf(prefs.skipInDark) }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Save battery in the dark", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "When the light sensor says it's very dark (under 3 lux, like a dark bedroom), skip the camera; " +
+                        "it couldn't recognize a face anyway. A sudden drop from normal light into darkness is still checked.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Switch(checked = skipDark, onCheckedChange = { skipDark = it; prefs.skipInDark = it })
+        }
+
         var suddenDark by remember(key) { mutableStateOf(prefs.lockOnSuddenDark) }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {

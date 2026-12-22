@@ -33,6 +33,11 @@ class Prefs(context: Context) {
         get() = sp.getFloat("dim_threshold", 0.30f)
         set(v) = sp.edit().putFloat("dim_threshold", v).apply()
 
+    /** Skip the camera when the light sensor says it's very dark (saves battery at night). */
+    var skipInDark: Boolean
+        get() = sp.getBoolean("skip_in_dark", true)
+        set(v) = sp.edit().putBoolean("skip_in_dark", v).apply()
+
     /** Lock when Bluetooth earphones disconnect while the phone is unlocked. */
     var lockOnEarphonesLost: Boolean
         get() = sp.getBoolean("lock_on_earphones_lost", true)

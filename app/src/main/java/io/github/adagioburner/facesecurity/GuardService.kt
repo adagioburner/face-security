@@ -173,6 +173,17 @@ class GuardService : LifecycleService() {
             if (!isUnlockedAndOn()) continue
             if (pauseReason() != null) continue
 
+            // Very dark (e.g. browsing in bed at night): skip the camera to save battery, it couldn't
+            // judge a face anyway. Not when the previous check was in normal light, because a sudden
+            // drop into darkness (pocket, purse) must still be checked and can lock.
+            val lux = AmbientLight.readLux(this)
+            if (prefs.skipInDark && lux != null && lux < DARK_LUX && (prevLight == null || prevLight!! < LIGHT_NORMAL)) {
+                Stats.update { it.copy(skipped = it.skipped + 1) }
+                Stats.log("Skipped camera (dark, %.0f lux)".format(lux))
+                delayMs = n
+                continue
+            }
+
             phase("checking")
             val outcome = withTimeoutOrNull(CHECK_TIMEOUT_MS) { check() } ?: Outcome.Skipped("check took too long")
             // Sudden darkness: normal light at the previous check, near-dark now, the screen
@@ -367,6 +378,7 @@ class GuardService : LifecycleService() {
         private const val UNLOCK_GRACE_MS = 10_000L
         private const val LIGHT_NORMAL = 50f // brightness considered normal light
         private const val LIGHT_DARK = 25f // brightness considered dark
+        private const val DARK_LUX = 3f // ambient light below this: too dark to bother with the camera
         private const val DIM_CUTOFF = 25f // below this light level, the dim-light strictness applies
         private const val LIGHT_LOW = 40f // below this, "no face" isn't counted toward the no-face lock
         private const val LIGHT_DROP_RATIO = 2.5f // must be at least this many times darker
