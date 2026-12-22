@@ -407,7 +407,8 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onAddAngle: () -> Unit, o
                 Text("Save battery in the dark", style = MaterialTheme.typography.titleSmall)
                 Text(
                     "When the light sensor says it's very dark (under 3 lux, like a dark bedroom), skip the camera; " +
-                        "it couldn't recognize a face anyway. A sudden drop from normal light into darkness is still checked.",
+                        "it couldn't recognize a face anyway. The camera is still used for the first check after an unlock " +
+                        "and after a check in normal light, so a sudden drop into darkness is seen.",
                     style = MaterialTheme.typography.bodySmall,
                 )
             }

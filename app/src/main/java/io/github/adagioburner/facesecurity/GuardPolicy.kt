@@ -158,13 +158,18 @@ internal object GuardPolicy {
 
     /**
      * Whether to leave the camera off because the light sensor says it is very dark (for example
-     * reading in bed at night): the camera couldn't judge a face anyway. Not when the previous
-     * check was in normal light, because a sudden drop into darkness (pocket, purse) must still be
-     * checked and can lock. And not while a lock is owed, because only a look can settle that.
+     * reading in bed at night): the camera couldn't judge a face anyway.
+     *
+     * Only when the camera itself saw less than normal light the last time it got a picture. The
+     * sensor's word is not taken without that, since a finger covers it. So the camera looks at
+     * the first check after an unlock, after a pause and after a long time with the screen off,
+     * and again after a check that ended without a picture. And after a look in normal light a
+     * drop into darkness (pocket, purse) is looked at and can lock.
+     * And not while a lock is owed, because only a look can settle that.
      */
     fun skipCameraInDark(enabled: Boolean, lux: Float?, state: State): Boolean =
         enabled && lux != null && lux < DARK_LUX && state.owedLock == null &&
-            (state.prevLight == null || state.prevLight < LIGHT_NORMAL)
+            state.prevLight != null && state.prevLight < LIGHT_NORMAL
 
     /** A fresh start: nothing counted, nothing seen, and the first check [waitMs] from now. */
     fun start(nowMs: Long, waitMs: Long): State = State(delayMs = waitMs, dueAtMs = nowMs + waitMs)

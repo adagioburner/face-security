@@ -27,6 +27,10 @@ won't expect.
   too, unless the screen was off for a minute or more.
   A lock that falls into the 10 seconds after an unlock is put off: the first check after them
   locks unless it sees you.
+- **Dark:** when the light sensor reads under 3 lux, the camera is left off to save battery (on
+  by default), but only if the camera itself saw less than normal light the last time it looked.
+  The first check after an unlock, a pause or a minute or more with the screen off always uses
+  the camera.
 - **No face in view** doesn't count as a miss. Optionally (off by default) it locks after
   K checks in a row with no face, ignoring checks in low light (scene below 40/255 or face
   too dark). In dim light the camera raises exposure and waits a moment for it to settle, and every

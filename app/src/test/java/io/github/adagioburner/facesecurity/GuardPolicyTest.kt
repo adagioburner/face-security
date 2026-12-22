@@ -287,8 +287,48 @@ class GuardPolicyTest {
     }
 
     @Test
-    fun `the camera may be left off when there was no check before`() {
-        assertTrue(skipInDark(lux = 0f, prevLight = null))
+    fun `the camera is not left off while it has no reading of its own`() {
+        assertFalse(skipInDark(lux = 0f, prevLight = null))
+    }
+
+    @Test
+    fun `after an unlock, a pause or a long time off the camera looks once, whatever it saw before`() {
+        // Before each of them the camera had seen a dim room, so the sensor was believed.
+        val dim = began.copy(state = used.copy(prevLight = 20f))
+        assertTrue(GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, state = dim.state))
+        val paused = GuardPolicy.pauseIs(dim, wifi, nowMs = 50_000, intervalMs = interval).session
+        val afterThat = mapOf(
+            "an unlock" to back(dim, UnlockTracker.Return.Unlocked, now = 50_000).session,
+            "a long time off" to back(dim, UnlockTracker.Return.LongBreak, now = 50_000).session,
+            "a pause" to GuardPolicy.pauseIs(paused, null, nowMs = 60_000, intervalMs = interval).session,
+        )
+        for ((what, session) in afterThat) {
+            assertFalse(what, GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, state = session.state))
+            // Once the camera has seen the dark for itself, the sensor is enough again.
+            val looked = after(session.state, CheckOutcome.NoFace(GuardPolicy.TOO_DARK), light = 6f, now = 70_000).state
+            assertTrue(what, GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, state = looked))
+        }
+        val shortBreak = back(dim, UnlockTracker.Return.ShortBreak, now = 50_000).session
+        assertTrue("a short time off changes nothing", GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, state = shortBreak.state))
+    }
+
+    @Test
+    fun `after a check that ended without a picture the camera looks again`() {
+        // It has seen nothing, dark or bright. Before it, the camera had seen the dark.
+        val sawDark = state(prevLight = 6f)
+        assertTrue(GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, state = sawDark))
+        val failed = after(sawDark, CheckOutcome.NoFace("error: IllegalStateException: Image is already closed"), light = null).state
+        assertNull(failed.prevLight)
+        assertFalse(GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, state = failed))
+    }
+
+    @Test
+    fun `a check that could not look leaves the camera's last reading as it was`() {
+        val busy = CheckOutcome.Skipped("camera busy or unavailable")
+        val noReading = after(fresh, busy, light = null).state
+        assertFalse("still none, so the camera looks", GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, state = noReading))
+        val sawDark = after(state(prevLight = 6f), busy, light = null).state
+        assertTrue("the dark it saw before still stands", GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, state = sawDark))
     }
 
     // When the next check is due
