@@ -2,14 +2,25 @@ name: Build APK
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
+
+# A newer push to the same pull request replaces the run in progress. A run on main is never
+# cancelled part way, so a release is not cut off in the middle.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    outputs:
+      signed: ${{ steps.signing.outputs.signed }}
+      version: ${{ steps.apk.outputs.version }}
     steps:
       # This repository uses SHA-256 object IDs, which actions/checkout can't fetch, so check out by hand.
       - name: Checkout
@@ -20,66 +31,113 @@ jobs:
           git remote add origin "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           git fetch -q --depth 1 origin "${GITHUB_REF}"
           git checkout -q FETCH_HEAD
-      - uses: actions/setup-java@v4
+          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 17
-      - uses: gradle/actions/setup-gradle@v4
+      # "basic" is the open-source cache. The default one is closed source under Gradle's terms of use.
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
       - name: Restore signing key
+        id: signing
         env:
           KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
         run: |
           if [ -n "$KEYSTORE_BASE64" ]; then
             echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
             echo "SIGNING_STORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
           else
             echo "::warning::Signing secrets are not set; building with a throwaway debug key."
           fi
-      - name: Build debug APK
+      # Gradle reads these as the buildNumber and gitSha properties that app/build.gradle.kts uses.
+      - name: Set the build's version
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          echo "ORG_GRADLE_PROJECT_buildNumber=${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+          echo "ORG_GRADLE_PROJECT_gitSha=${HEAD_SHA::7}" >> "$GITHUB_ENV"
+      - name: Unit tests, debug APK and lint
         env:
           SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
           SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
           SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
-        run: ./gradlew --no-daemon assembleDebug lintDebug
-      - name: List APK permissions
+        run: ./gradlew --no-daemon testDebugUnitTest assembleDebug lintDebug
+      - name: Check the APK's permissions and read its version
+        id: apk
         run: |
           AAPT2=$(ls -d "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)
-          "$AAPT2" dump permissions app/build/outputs/apk/debug/app-debug.apk
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          "$AAPT2" dump permissions "$APK" | tee permissions.txt
+          # The app promises that nothing leaves the phone, so it must not be able to use the network.
+          if grep -qF "name='android.permission.INTERNET'" permissions.txt; then
+            echo "::error::The APK asks for the INTERNET permission."
+            exit 1
+          fi
+          VERSION=$("$AAPT2" dump badging "$APK" | sed -n "s/.* versionName='\([^']*\)'.*/\1/p" | head -1)
+          echo "Version: $VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
       - name: Build signed release APK
-        if: env.SIGNING_STORE_FILE != ''
+        if: steps.signing.outputs.signed == 'true'
         env:
           SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
           SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
           SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
-        run: ./gradlew --no-daemon assembleRelease
-      - name: Publish APK to the "latest" release
-        if: env.SIGNING_STORE_FILE != '' && github.event_name != 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
+          ./gradlew --no-daemon assembleRelease
           cp app/build/outputs/apk/release/app-release.apk face-security.apk
-          if gh release view latest -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload latest face-security.apk --clobber -R "$GITHUB_REPOSITORY"
-          else
-            gh release create latest face-security.apk -R "$GITHUB_REPOSITORY" --prerelease \
-              --title "Latest build" --notes "Signed APK from the newest build. Updated on every push." \
-              --target "$GITHUB_SHA"
-          fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: face-security-release-apk
-          path: app/build/outputs/apk/release/*.apk
+          path: face-security.apk
           if-no-files-found: ignore
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: face-security-debug-apk
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: ignore
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: lint-report
           path: app/build/reports/lint-results-debug.html
           if-no-files-found: ignore
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: test-report
+          path: app/build/reports/tests/testDebugUnitTest/
+          if-no-files-found: ignore
+
+  # Only main publishes. The "latest" release is where the phone gets its APK from, so a build of
+  # any other branch must not replace it. This is also the only job that may write to the repository.
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.build.outputs.signed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: face-security-release-apk
+      - name: Publish APK to the "latest" release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          NOTES="Version ${VERSION}, built from commit ${GITHUB_SHA} on main. Replaced on every merge to main."
+          if gh release view latest -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload latest face-security.apk --clobber -R "$GITHUB_REPOSITORY"
+            gh release edit latest -R "$GITHUB_REPOSITORY" --notes "$NOTES"
+            # Keep the tag on the commit the APK was built from.
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/latest" -f sha="$GITHUB_SHA" -F force=true --silent \
+              || echo "::warning::Could not move the 'latest' tag to ${GITHUB_SHA}."
+          else
+            gh release create latest face-security.apk -R "$GITHUB_REPOSITORY" --prerelease \
+              --title "Latest build" --notes "$NOTES" --target "$GITHUB_SHA"
+          fi

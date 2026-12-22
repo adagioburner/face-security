@@ -4,6 +4,11 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// CI passes its run number and the commit, so every build has its own version and a newer build
+// always installs over an older one. A build on a developer's machine is build 1 of "local".
+val buildNumber = (findProperty("buildNumber") as String?)?.toIntOrNull() ?: 1
+val gitSha = (findProperty("gitSha") as String?)?.takeIf { it.isNotBlank() } ?: "local"
+
 android {
     namespace = "io.github.adagioburner.facesecurity"
     compileSdk = 35
@@ -12,8 +17,8 @@ android {
         applicationId = "io.github.adagioburner.facesecurity"
         minSdk = 28 // GLOBAL_ACTION_LOCK_SCREEN needs Android 9
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = buildNumber
+        versionName = "0.3.$buildNumber ($gitSha)"
     }
 
     // Release signing comes from environment variables (set from GitHub secrets in CI),
