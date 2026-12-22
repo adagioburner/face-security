@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Face Security</string>
+    <string name="admin_label">Face Security</string>
+    <string name="admin_description">Locks the screen when someone other than you is using the phone.</string>
+    <string name="admin_explanation">Face Security only uses this to lock the screen when it sees a face that isn\'t yours. It can\'t erase data or change your password.</string>
+    <string name="admin_disable_warning">To turn this off, open Face Security and switch protection off first, or use its \"Turn off and uninstall\" button.</string>
+</resources>

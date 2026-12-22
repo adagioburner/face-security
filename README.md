@@ -20,10 +20,33 @@ won't expect.
   then closes it. Checks only happen while the screen is on and unlocked.
 - **Timing:** after a match it waits N, growing up to 2×N while you keep matching. After an
   unknown face it re-checks in 5 seconds, so M misses lock quickly.
-- **No face in view** (looking away, phone on a table) doesn't count as a miss. You can
-  optionally lock after K checks in a row with no face.
-- **Locking:** an accessibility service calls `GLOBAL_ACTION_LOCK_SCREEN` (Android 9+).
-  It reads no screen content.
+- **No face in view** doesn't count as a miss. Optionally (off by default) it locks after
+  K checks in a row with no face, ignoring checks in low light (scene below 40/255 or face
+  too dark). In dim light the camera raises exposure and waits a moment for it to settle, and every
+  face's contrast is stretched to the full range before matching, so dim faces look closer
+  to well-lit ones.
+- **Trusted Wi-Fi (optional):** checks pause on Wi-Fi networks you mark as trusted. Android
+  only reveals the Wi-Fi name to apps with precise location permission, so the app asks for
+  it when you tap "Trust". Without it, everything else works; there's just no pause.
+- **Sudden darkness:** if the scene was in normal light at one check and is nearly dark
+  at the next (at least 2.5× darker, below 25/255), the screen stayed unlocked in between,
+  and your face isn't confirmed, it locks immediately (on by default). The log shows the
+  light level at each check for tuning.
+- **Earphones:** if Bluetooth earphones disconnect while the phone is unlocked, it locks
+  (on by default, can be switched off). Uses the audio device list, so no Bluetooth
+  permission. A 2-second recheck ignores headsets briefly switching profiles for calls.
+- **Opening the app:** with protection on, opening the app locks the phone first, so only
+  someone who can unlock it can change settings or turn protection off. After you leave the
+  app for more than 30 s, it locks again on the next open.
+- **Removing the lock permission:** with protection on, trying to deactivate Face Security in
+  Settings → Device admin apps locks the phone. Turn protection off in the app first.
+- **Trusted earphones (optional):** face checks pause while trusted Bluetooth earphones are
+  connected. If someone takes the phone out of range, the earphones drop and the earphone
+  lock fires. Identified via the audio device list, so no Bluetooth permission.
+- **Locking:** the app is a device admin with a single policy, "lock the screen", and calls
+  `DevicePolicyManager.lockNow()`. After that lock, Android usually asks for your PIN or
+  password rather than face or fingerprint. A device admin app also can't be uninstalled
+  until it's deactivated.
 
 ## Defaults
 
@@ -41,12 +64,12 @@ Use **Test recognition** in the app to see your own scores, then set strictness 
 - **Green camera dot.** Android 12+ shows a privacy dot whenever the camera is used. Apps
   can't hide it.
 - **Notification.** A foreground service must show a notification. It's set to the lowest
-  importance and titled "System service", but it's there in the shade.
+  importance ("Face Security is active"), but it's there in the shade.
 - **After a reboot** Android doesn't allow a camera service to start in the background
   (Android 14+), so the app posts a "Tap to turn protection back on" notification. Opening
   the app also re-arms it.
-- **Someone who knows it's there** can force-stop the app or turn off its accessibility
-  service from Settings.
+- **Someone who knows it's there** can force-stop the app or deactivate its device admin
+  from Settings.
 
 ## Building
 
@@ -55,5 +78,11 @@ Every push builds a debug APK in GitHub Actions; download it from the run's arti
 
 ### Installing a sideloaded build
 
-Android 13+ greys out the accessibility switch for apps installed outside the Play Store.
-Open **App info → ⋮ → Allow restricted settings**, then turn the service on.
+Android 13+ may block device admin activation for apps installed outside the Play Store.
+If so, open **App info → ⋮ → Allow restricted settings**, then tap Activate again.
+
+### Signing
+
+CI builds a signed release APK when these repository secrets are set:
+`SIGNING_KEYSTORE_BASE64`, `SIGNING_STORE_PASSWORD`, `SIGNING_KEY_ALIAS`, `SIGNING_KEY_PASSWORD`.
+Without them it only builds the debug APK.
