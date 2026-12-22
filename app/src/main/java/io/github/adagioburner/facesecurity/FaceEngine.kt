@@ -66,7 +66,7 @@ class FaceEngine(context: Context) : Closeable {
         val aligned = align(frame, face)
         val px = IntArray(SIZE * SIZE)
         aligned.getPixels(px, 0, SIZE, 0, 0, SIZE, SIZE)
-        if (FaceMath.meanLuma(px) < MIN_BRIGHTNESS) return FaceResult.NoFace("too dark")
+        if (FaceMath.meanLuma(px) < MIN_BRIGHTNESS) return FaceResult.NoFace(GuardPolicy.TOO_DARK)
         return FaceResult.Found(embed(px))
     }
 
