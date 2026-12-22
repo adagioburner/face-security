@@ -157,6 +157,22 @@ class GuardPolicyTest {
         assertEquals("No face (no face, light %.0f), low light, not counted".format(-1f), step.log)
     }
 
+    @Test
+    fun `a percent sign in the reason is logged as it is`() {
+        // The reason can carry the text of an error. Used as a format pattern, "100%" would throw
+        // and stop the guard.
+        val failed = CheckOutcome.NoFace("error: IllegalStateException: buffer 100% full")
+        assertEquals(
+            "No face (error: IllegalStateException: buffer 100%% full, light %.0f), 1/3".format(120f),
+            after(fresh, failed).log,
+        )
+        assertEquals(
+            "No face (error: IllegalStateException: buffer 100%% full, light %.0f), low light, not counted".format(30f),
+            after(fresh, failed, light = 30f).log,
+        )
+        assertEquals("Skipped (camera 100% busy)", after(fresh, CheckOutcome.Skipped("camera 100% busy")).log)
+    }
+
     // Checks that could not look
 
     @Test

@@ -137,7 +137,7 @@ internal object GuardPolicy {
                 if (lowLight || k == 0) {
                     Step(
                         state = s.copy(delayMs = n),
-                        log = "No face (${outcome.reason}, light %.0f)%s".format(shownLight, if (lowLight && k > 0) ", low light, not counted" else ""),
+                        log = "No face (%s, light %.0f)%s".format(outcome.reason, shownLight, if (lowLight && k > 0) ", low light, not counted" else ""),
                         counter = Counter.NoFace,
                     )
                 } else {
@@ -145,7 +145,7 @@ internal object GuardPolicy {
                     val lock = noFaces >= k
                     Step(
                         state = s.copy(noFaces = if (lock) 0 else noFaces, delayMs = n),
-                        log = "No face (${outcome.reason}, light %.0f), %d/%d".format(shownLight, noFaces, k),
+                        log = "No face (%s, light %.0f), %d/%d".format(outcome.reason, shownLight, noFaces, k),
                         counter = Counter.NoFace,
                         lock = if (lock) "no face seen $k times" else null,
                     )
