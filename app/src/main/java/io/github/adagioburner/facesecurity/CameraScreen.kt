@@ -140,8 +140,12 @@ fun CameraScreen(mode: CameraMode, adding: Boolean = false, onFinished: (List<Fl
         }
         onDispose {
             analysis.clearAnalyzer()
-            // Only this screen's own use: a background check may already have the camera again.
-            runCatching { ProcessCameraProvider.getInstance(context).get().unbind(preview, analysis) }
+            // Only this screen's own use, and only if it still has it: a background check may
+            // already have the camera again.
+            runCatching {
+                val provider = ProcessCameraProvider.getInstance(context).get()
+                for (useCase in listOf(preview, analysis)) if (provider.isBound(useCase)) provider.unbind(useCase)
+            }
             worker.execute { engine.close() }
             worker.shutdown()
         }

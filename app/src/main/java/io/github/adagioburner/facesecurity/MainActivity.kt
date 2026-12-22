@@ -10,8 +10,6 @@ import android.app.KeyguardManager
 import android.os.Bundle
 import android.os.SystemClock
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -41,7 +39,6 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -86,6 +83,8 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         if (gateOpen) leftAt = SystemClock.elapsedRealtime()
+        // A camera screen does not stay open behind another app or a dark screen, so checks go on.
+        screens.appStopped()
     }
 
     /**
@@ -142,6 +141,9 @@ class MainActivity : ComponentActivity() {
         private const val LOCK_VALID_MS = 120_000L // a lock older than this no longer counts for opening
         private var leftAt = Long.MAX_VALUE
 
+        /** Which screen shows. Like the gate, it outlives the activity, so nothing can leave the camera claimed. */
+        internal val screens = AppScreens(GuardService::setAppHasCamera)
+
         fun hasCamera(c: Context) =
             ContextCompat.checkSelfPermission(c, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
 
@@ -169,20 +171,8 @@ private fun LockedScreen() {
 @Composable
 private fun App(resumeTick: Int) {
     val context = LocalContext.current
-    val screens = remember { AppScreens(GuardService::setAppHasCamera) }
+    val screens = MainActivity.screens
     var tick by remember { mutableIntStateOf(0) }
-
-    // A camera screen ends when the app leaves the foreground or this part of the UI goes away,
-    // so the background checks get the camera back.
-    val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_STOP) screens.appStopped() }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-            screens.close()
-        }
-    }
 
     when (val screen = screens.screen) {
         Screen.Enroll, Screen.AddAngle -> {
@@ -199,7 +189,8 @@ private fun App(resumeTick: Int) {
                     }
                     tick++
                     screens.close()
-                    // After the first registration protection can start. Otherwise it is already running.
+                    // Protection that was switched on but had no face to go by can start now.
+                    // Otherwise it is already running, or off, and this does nothing.
                     MainActivity.startGuardIfNeeded(context)
                 },
             )

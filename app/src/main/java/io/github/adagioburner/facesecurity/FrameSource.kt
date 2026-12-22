@@ -13,6 +13,7 @@ import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.lifecycle.LifecycleOwner
+import com.google.common.util.concurrent.Futures
 import kotlinx.coroutines.guava.await
 
 /** Shared CameraX setup for the front camera at low resolution, used by both enrollment and checks. */
@@ -35,7 +36,12 @@ object FrameSource {
         .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
         .build()
 
-    suspend fun provider(context: Context): ProcessCameraProvider = ProcessCameraProvider.getInstance(context).await()
+    /**
+     * CameraX, started on first use. If the caller is cancelled while it starts, only the caller's
+     * wait ends: cancelling CameraX's own start-up would make every later use of the camera fail.
+     */
+    suspend fun provider(context: Context): ProcessCameraProvider =
+        Futures.nonCancellationPropagating(ProcessCameraProvider.getInstance(context)).await()
 
     /**
      * Takes the front camera for [useCases]; whoever had it loses it. It does not suspend, so on

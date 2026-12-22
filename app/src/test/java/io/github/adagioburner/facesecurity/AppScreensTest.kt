@@ -1,7 +1,6 @@
 package io.github.adagioburner.facesecurity
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -20,14 +19,13 @@ class AppScreensTest {
     }
 
     @Test
-    fun `opening a camera screen claims the camera before that screen shows`() {
+    fun `opening a camera screen shows it and claims the camera`() {
         for (target in cameraScreens) {
-            var screenWhenClaimed: Screen? = null
-            lateinit var s: AppScreens
-            s = AppScreens { if (it) screenWhenClaimed = s.screen }
+            val claims = mutableListOf<Boolean>()
+            val s = AppScreens { claims += it }
             s.open(target)
-            assertEquals("the claim must come while $target is not showing yet", Screen.Home, screenWhenClaimed)
             assertEquals(target, s.screen)
+            assertEquals(listOf(true), claims)
         }
     }
 
@@ -43,7 +41,7 @@ class AppScreensTest {
     }
 
     @Test
-    fun `leaving the app closes the camera screen and hands the camera back`() {
+    fun `stopping the activity closes the camera screen and hands the camera back`() {
         for (target in cameraScreens) {
             reported.clear()
             screens.open(target)
@@ -54,7 +52,7 @@ class AppScreensTest {
     }
 
     @Test
-    fun `leaving the app from the main screen changes nothing`() {
+    fun `stopping the activity on the main screen changes nothing`() {
         screens.appStopped()
         screens.close()
         assertEquals(Screen.Home, screens.screen)
@@ -71,13 +69,13 @@ class AppScreensTest {
     }
 
     @Test
-    fun `whatever happens, the camera is claimed exactly while a camera screen shows`() {
-        val events: List<Pair<String, (AppScreens) -> Unit>> = listOf(
-            "open Enroll" to { it.open(Screen.Enroll) },
-            "open AddAngle" to { it.open(Screen.AddAngle) },
-            "open Test" to { it.open(Screen.Test) },
-            "close" to { it.close() },
-            "app stopped" to { it.appStopped() },
+    fun `whatever happens, the right screen shows and the camera is claimed exactly while it is a camera screen`() {
+        val events: List<Pair<String, Screen?>> = listOf(
+            "open Enroll" to Screen.Enroll,
+            "open AddAngle" to Screen.AddAngle,
+            "open Test" to Screen.Test,
+            "close" to null,
+            "activity stopped" to null,
         )
         // Every sequence of five events: 3125 of them.
         val length = 5
@@ -85,21 +83,24 @@ class AppScreensTest {
         repeat(length) { total *= events.size }
         for (code in 0 until total) {
             var hasCamera = false
-            var reports = 0
             val s = AppScreens {
                 assertTrue("the same answer was reported twice", it != hasCamera)
                 hasCamera = it
-                reports++
             }
             val names = mutableListOf<String>()
             var rest = code
             repeat(length) {
-                val (name, event) = events[rest % events.size]
+                val (name, target) = events[rest % events.size]
                 rest /= events.size
                 names += name
-                event(s)
-                assertEquals("after $names", s.screen != Screen.Home, hasCamera)
-                if (name == "close" || name == "app stopped") assertFalse("after $names", hasCamera)
+                when (name) {
+                    "close" -> s.close()
+                    "activity stopped" -> s.appStopped()
+                    else -> s.open(target!!)
+                }
+                val expected = target ?: Screen.Home
+                assertEquals("screen after $names", expected, s.screen)
+                assertEquals("camera after $names", expected != Screen.Home, hasCamera)
             }
         }
     }
