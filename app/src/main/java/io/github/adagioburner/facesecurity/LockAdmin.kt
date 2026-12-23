@@ -29,11 +29,13 @@ class LockAdmin : DeviceAdminReceiver() {
 
         fun isEnabled(context: Context): Boolean = dpm(context).isAdminActive(component(context))
 
-        /** Returns false if the app isn't an active device admin. */
+        /** Returns false if the app isn't an active device admin. Call it on the main thread. */
         fun lockNow(context: Context): Boolean {
             if (!isEnabled(context)) return false
             return try {
                 dpm(context).lockNow()
+                // The guard gives a fresh start after the app's own lock, wherever it came from.
+                GuardService.appLockedPhone()
                 true
             } catch (e: SecurityException) {
                 false

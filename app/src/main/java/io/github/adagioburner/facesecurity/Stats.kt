@@ -12,7 +12,7 @@ object Stats {
     data class Snapshot(
         val running: Boolean = false,
         val paused: Boolean = false,
-        /** What the service is doing right now, e.g. "waiting for unlock". */
+        /** What the service is doing right now, e.g. "screen off or locked". */
         val phase: String = "",
         val checks: Int = 0,
         val matches: Int = 0,

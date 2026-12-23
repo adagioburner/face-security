@@ -1,0 +1,309 @@
+package io.github.adagioburner.facesecurity
+
+import io.github.adagioburner.facesecurity.UnlockTracker.Return
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * The unlock tracker and the rules together, against a phone that follows a script. The guard in
+ * these tests waits the way the service does: it looks when a screen event arrives and when the
+ * tracker's timer says so, and it does not look while the phone sleeps.
+ */
+class GuardJourneyTest {
+
+    private val interval = 30_000L
+    private val settings = GuardPolicy.Settings(
+        intervalMs = interval,
+        retryMs = 5_000,
+        missesToLock = 2,
+        noFaceToLock = 0,
+        lockOnSuddenDark = true,
+    )
+    private val stranger = CheckOutcome.Mismatch(0.12f)
+    private val owner = CheckOutcome.Match(0.71f)
+
+    /** A phone whose screen and lock screen follow a script. */
+    private class Phone(val hasPin: Boolean = true) {
+        private data class Shown(val screenOn: Boolean = true, val lockScreen: Boolean = false, val asksForPin: Boolean = false)
+
+        private val shown = sortedMapOf(0L to Shown())
+        private val sleeps = mutableListOf<LongRange>()
+
+        /** Times at which Android sends the guard a screen event. */
+        val events = sortedSetOf<Long>()
+
+        /** Times at which Android announces a dismissed lock screen. Each is a screen event too. */
+        val announcements = sortedSetOf<Long>()
+
+        private fun change(at: Long, f: (Shown) -> Shown) {
+            require(at >= shown.lastKey()) { "a script is written in the order of time, and $at comes before ${shown.lastKey()}" }
+            shown[at] = f(shown.headMap(at + 1).values.last())
+        }
+
+        fun screenOff(at: Long) {
+            change(at) { it.copy(screenOn = false) }
+            events += at
+        }
+
+        fun screenOn(at: Long) {
+            change(at) { it.copy(screenOn = true) }
+            events += at
+        }
+
+        /** The lock screen comes up. Android sends no event for it. */
+        fun lockScreenUp(at: Long, asksForPin: Boolean) = change(at) { it.copy(lockScreen = true, asksForPin = asksForPin) }
+
+        /** The lock screen goes away, by a PIN, a fingerprint or a swipe. Android announces it a moment later. */
+        fun lockScreenGone(at: Long, announcedAfterMs: Long = 150) {
+            change(at) { it.copy(lockScreen = false, asksForPin = false) }
+            announcements += at + announcedAfterMs
+            events += at + announcedAfterMs
+        }
+
+        /** The phone sleeps: the guard's timer stands still, and only a screen event wakes it. */
+        fun sleeps(from: Long, to: Long) {
+            sleeps += from..to
+        }
+
+        fun screenIsOn(at: Long) = shown.headMap(at + 1).values.last().screenOn
+        fun lockScreenShows(at: Long) = shown.headMap(at + 1).values.last().lockScreen
+        fun asksForPin(at: Long) = shown.headMap(at + 1).values.last().asksForPin
+        fun inUse(at: Long) = screenIsOn(at) && !lockScreenShows(at)
+
+        /** When a timer set for [at] fires: at once, or when the sleep it falls into ends. */
+        fun timerFires(at: Long): Long = sleeps.firstOrNull { at in it }?.last ?: at
+    }
+
+    /** The guard: the tracker, the session, and the service's way of waiting. */
+    private inner class Guard(val phone: Phone) {
+        val tracker = UnlockTracker(appLockShowsMs = 20_000)
+        var session = GuardPolicy.begin(nowMs = 0, intervalMs = interval)
+        val log = mutableListOf<String>()
+        private var heardUpTo = -1L
+
+        /**
+         * The phone is found out of use at [from]. Waits until it is in use again, applies the
+         * verdict to the session, and returns the verdict and the time it came.
+         */
+        fun waitUntilInUse(from: Long): Pair<UnlockTracker.Verdict, Long> {
+            assertTrue("the phone is in use at $from", !phone.inUse(from))
+            var t = from
+            repeat(100_000) {
+                phone.announcements.subSet(heardUpTo + 1, t + 1).forEach { tracker.lockScreenDismissed(it, phone.hasPin) }
+                heardUpTo = t
+                val look = tracker.look(t, phone.screenIsOn(t), phone.lockScreenShows(t), phone.asksForPin(t))
+                when (look) {
+                    is UnlockTracker.Look.Back -> {
+                        val turn = GuardPolicy.backInUse(session, look.verdict, "test", t, interval)
+                        session = turn.session
+                        log += turn.log
+                        return look.verdict to t
+                    }
+                    is UnlockTracker.Look.Again -> t = minOf(phone.timerFires(t + look.inMs), phone.events.higher(t) ?: Long.MAX_VALUE)
+                }
+            }
+            error("the guard never got a verdict")
+        }
+
+        /** A check at [at] that sees [outcome]. Returns why the phone is locked now, or null. */
+        fun check(at: Long, outcome: CheckOutcome, light: Float? = 120f): String? {
+            assertTrue("the check at $at is due", session.state.dueAtMs <= at)
+            val step = GuardPolicy.afterCheck(session.state, outcome, light, settings, at)
+            session = session.copy(state = step.state)
+            log += step.log
+            // As in the service: a lock in the time after an unlock does not happen.
+            if (step.lock == null || GuardPolicy.graceLeftMs(session, at) > 0) return null
+            tracker.lockedByApp(at)
+            return step.lock
+        }
+    }
+
+    @Test
+    fun `on a phone with a lock delay, the power button no longer clears a stranger's miss or puts the next check off`() {
+        val phone = Phone()
+        val guard = Guard(phone)
+        assertNull(guard.check(30_000, stranger))
+        assertEquals(35_000L, guard.session.state.dueAtMs)
+
+        // Two seconds before the next check: off and on again. Inside the lock delay no lock screen comes up.
+        phone.screenOff(33_000)
+        phone.screenOn(34_000)
+        val (verdict, at) = guard.waitUntilInUse(33_000)
+
+        assertEquals(UnlockTracker.Verdict(Return.ShortBreak, UnlockTracker.NOT_SEEN_LOCKED, awayMs = 1_000), verdict)
+        assertEquals("half a second after the screen came on", 34_500L, at)
+        assertEquals("the check stays where it was", 35_000L, guard.session.state.dueAtMs)
+        assertEquals("unrecognized face", guard.check(35_000, stranger))
+    }
+
+    @Test
+    fun `doing that before every check does not help either`() {
+        val phone = Phone()
+        val guard = Guard(phone)
+        assertNull(guard.check(30_000, stranger))
+        // Off and on every 1.2 seconds, for a minute.
+        var t = 31_000L
+        var verdicts = 0
+        while (t < 91_000) {
+            phone.screenOff(t)
+            phone.screenOn(t + 600)
+            val (verdict, _) = guard.waitUntilInUse(t)
+            assertEquals(Return.ShortBreak, verdict.back)
+            assertEquals(1, guard.session.state.misses)
+            assertEquals(35_000L, guard.session.state.dueAtMs)
+            verdicts++
+            t += 1_200
+        }
+        assertEquals(50, verdicts)
+        assertEquals("unrecognized face", guard.check(t, stranger))
+    }
+
+    @Test
+    fun `a phone that locks with the power button and is unlocked with the PIN gets a fresh start`() {
+        val phone = Phone()
+        val guard = Guard(phone)
+        assertNull(guard.check(30_000, stranger))
+
+        phone.screenOff(33_000)
+        phone.lockScreenUp(33_050, asksForPin = true)
+        phone.sleeps(35_000, 3_600_000)
+        phone.screenOn(3_600_000)
+        phone.lockScreenGone(3_604_000)
+        val (verdict, at) = guard.waitUntilInUse(33_000)
+
+        assertEquals(Return.Unlocked, verdict.back)
+        assertEquals(UnlockTracker.SEEN_LOCKED, verdict.evidence)
+        assertTrue("known as soon as the lock screen is gone: $at", at in 3_604_000..3_604_300)
+        assertEquals(GuardPolicy.start(at, interval), guard.session.state)
+        assertEquals(at, guard.session.unlockedAtMs)
+        assertEquals("Unlocked: seen locked, away 3571 s (noticed by test)", guard.log.last())
+    }
+
+    @Test
+    fun `a fingerprint on a dark screen is an unlock even if the phone locked in its sleep, unseen`() {
+        val phone = Phone()
+        val guard = Guard(phone)
+        assertNull(guard.check(30_000, stranger))
+
+        // The screen times out. The phone falls asleep before the lock delay is over, and locks in its sleep.
+        phone.screenOff(33_000)
+        phone.sleeps(34_500, 600_000)
+        phone.lockScreenUp(38_000, asksForPin = true)
+        // The fingerprint wakes and unlocks it in one go.
+        phone.screenOn(600_000)
+        phone.lockScreenGone(600_000, announcedAfterMs = 150)
+        val (verdict, at) = guard.waitUntilInUse(33_000)
+
+        assertEquals(UnlockTracker.Verdict(Return.Unlocked, UnlockTracker.ANNOUNCED, awayMs = 567_000), verdict)
+        assertEquals("as soon as Android said so", 600_150L, at)
+        assertEquals(0, guard.session.state.misses)
+        assertEquals(GuardPolicy.UNLOCK_GRACE_MS, GuardPolicy.graceLeftMs(guard.session, at))
+    }
+
+    @Test
+    fun `with Smart Lock, swiping the lock screen away is not an unlock`() {
+        val phone = Phone()
+        val guard = Guard(phone)
+        assertNull(guard.check(30_000, stranger))
+
+        // The power button puts the lock screen up, but Android asks for nothing.
+        phone.screenOff(33_000)
+        phone.lockScreenUp(33_050, asksForPin = false)
+        phone.screenOn(50_000)
+        phone.lockScreenGone(51_000)
+        val (verdict, at) = guard.waitUntilInUse(33_000)
+
+        assertEquals(Return.ShortBreak, verdict.back)
+        assertEquals(UnlockTracker.STOOD_OPEN, verdict.evidence)
+        assertTrue("with no wait for Android's word: $at", at in 51_000..51_300)
+        assertEquals(1, guard.session.state.misses)
+        assertEquals("the check was overdue and still is", 35_000L, guard.session.state.dueAtMs)
+        assertNull("no time without locks", guard.session.unlockedAtMs)
+
+        // Off and on right afterwards is no unlock either: Android's word about the swipe is not kept for it.
+        phone.screenOff(at + 100)
+        phone.screenOn(at + 2_000)
+        val (next, _) = guard.waitUntilInUse(at + 100)
+        assertEquals(Return.ShortBreak, next.back)
+        assertEquals("unrecognized face", guard.check(at + 2_600, stranger))
+    }
+
+    @Test
+    fun `with Smart Lock, off, on and a quick swipe on a phone that is awake is not an unlock`() {
+        val phone = Phone()
+        val guard = Guard(phone)
+        assertNull(guard.check(30_000, stranger))
+
+        phone.screenOff(33_000) // the power button
+        phone.lockScreenUp(33_250, asksForPin = false) // up once the screen is dark, and asking for nothing
+        phone.screenOn(33_500) // the power button again
+        phone.lockScreenGone(34_050) // swiped away about half a second after the wake
+        val (verdict, _) = guard.waitUntilInUse(33_000)
+
+        assertEquals(UnlockTracker.STOOD_OPEN, verdict.evidence)
+        assertEquals("the stranger's miss still stands", 1, guard.session.state.misses)
+        assertEquals("and so does the check", 35_000L, guard.session.state.dueAtMs)
+        assertNull("no time without locks", guard.session.unlockedAtMs)
+    }
+
+    @Test
+    fun `with Smart Lock, tapping the phone awake before the power button does not turn the swipe into an unlock`() {
+        val phone = Phone()
+        val guard = Guard(phone)
+        assertNull(guard.check(30_000, stranger))
+
+        phone.screenOff(31_000) // times out, and the lock delay starts
+        phone.screenOn(33_000) // tapped awake inside the lock delay
+        phone.screenOff(33_300) // the power button, which locks at once
+        phone.lockScreenUp(33_350, asksForPin = false)
+        phone.screenOn(34_500)
+        phone.lockScreenGone(35_000)
+        val (verdict, _) = guard.waitUntilInUse(31_000)
+
+        assertEquals(UnlockTracker.STOOD_OPEN, verdict.evidence)
+        assertEquals(1, guard.session.state.misses)
+        assertNull(guard.session.unlockedAtMs)
+    }
+
+    @Test
+    fun `after the app locks the phone, the unlock is a fresh start whatever the guard gets to see`() {
+        val phone = Phone()
+        val guard = Guard(phone)
+        assertNull(guard.check(30_000, stranger))
+        assertEquals("unrecognized face", guard.check(35_000, stranger))
+
+        // The lock, and an unlock by fingerprint so quick that the guard never looks at the lock screen.
+        phone.screenOff(35_020)
+        phone.sleeps(35_030, 36_000)
+        phone.lockScreenUp(35_040, asksForPin = true)
+        phone.screenOn(36_000)
+        phone.lockScreenGone(36_000, announcedAfterMs = 900)
+        val (verdict, at) = guard.waitUntilInUse(35_020)
+
+        assertEquals(UnlockTracker.Verdict(Return.Unlocked, UnlockTracker.APP_LOCKED, awayMs = 980), verdict)
+        assertEquals(36_000L, at)
+        assertEquals(GuardPolicy.start(36_000, interval), guard.session.state)
+        assertNull("the owner is seen at the first check", guard.check(66_000, owner))
+    }
+
+    @Test
+    fun `on a phone with no PIN, turning the screen on is never an unlock`() {
+        val phone = Phone(hasPin = false)
+        val guard = Guard(phone)
+        assertNull(guard.check(30_000, stranger))
+
+        phone.screenOff(33_000)
+        phone.lockScreenUp(33_050, asksForPin = false)
+        phone.sleeps(35_000, 900_000)
+        phone.screenOn(900_000)
+        phone.lockScreenGone(900_400)
+        val (verdict, _) = guard.waitUntilInUse(33_000)
+
+        assertEquals(Return.LongBreak, verdict.back)
+        assertEquals(1, guard.session.state.misses)
+        assertNull("the light of a quarter of an hour ago means nothing", guard.session.state.prevLight)
+        assertEquals("unrecognized face", guard.check(900_500, stranger))
+    }
+}

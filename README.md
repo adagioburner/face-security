@@ -20,6 +20,11 @@ won't expect.
   then closes it. Checks only happen while the screen is on and unlocked.
 - **Timing:** after a match it waits N, growing up to 2×N while you keep matching. After an
   unknown face it re-checks in 5 seconds, so M misses lock quickly.
+- **Unlocking:** when the phone was locked and then unlocked, the counts are cleared, the first
+  check comes a full N later, and nothing locks for 10 seconds. If the screen only went off and
+  came back on, none of that happens: the counts are kept, the next check comes within 3
+  seconds, and the screen going off and on does not push it back. The last light level is kept
+  too, unless the screen was off for a minute or more.
 - **No face in view** doesn't count as a miss. Optionally (off by default) it locks after
   K checks in a row with no face, ignoring checks in low light (scene below 40/255 or face
   too dark). In dim light the camera raises exposure and waits a moment for it to settle, and every
