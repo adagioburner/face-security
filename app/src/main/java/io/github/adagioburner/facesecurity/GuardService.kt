@@ -51,7 +51,7 @@ class GuardService : LifecycleService() {
             if (intent.action == Intent.ACTION_USER_PRESENT) {
                 unlockTracker.lockScreenDismissed(
                     nowMs = now(),
-                    deviceSecure = getSystemService(KeyguardManager::class.java).isDeviceSecure,
+                    deviceSecure = LockAdmin.phoneHasLock(this@GuardService),
                 )
             }
             wake.trySend(intent.action ?: "")
@@ -78,6 +78,8 @@ class GuardService : LifecycleService() {
         Notifications.cancel(this, Notifications.ID_REARM)
         // A warning left over from an earlier run says nothing about this one.
         Notifications.cancel(this, Notifications.ID_CHECKS)
+        // Not on a phone without a lock of its own: stop before the log or the app's state says protection is on.
+        if (stopIfPhoneHasNoLock()) return
         prefs = Prefs(this)
         store = FaceStore(this)
         FaceStore.deleteOldFormats(this)
@@ -182,6 +184,7 @@ class GuardService : LifecycleService() {
     private suspend fun guardLoop() {
         wake.tryReceive() // forget an event from before this service started
         while (true) {
+            if (stopIfPhoneHasNoLock()) return
             val device = device()
             if (!device.inUse) {
                 // Locked or screen off: wait until the phone is in use again, and note on the way
@@ -246,6 +249,27 @@ class GuardService : LifecycleService() {
         }
     }
 
+    /** The guard has stopped itself, and has said so. */
+    private var stopping = false
+
+    /**
+     * The app's lock rests on the phone's own, so on a phone without a PIN, pattern or password
+     * the guard does not run: it says why, in the log and in the "Face Security is off"
+     * notification, and stops. Returns whether it has stopped.
+     *
+     * Called before the guard starts, on every pass of the loop and before every lock, because
+     * this app is not told when the phone's lock is removed.
+     */
+    private fun stopIfPhoneHasNoLock(): Boolean {
+        if (stopping) return true
+        val why = GuardPolicy.stopsBecause(LockAdmin.phoneHasLock(this)) ?: return false
+        stopping = true
+        Stats.log(why)
+        Notifications.rearm(this)
+        stopSelf()
+        return true
+    }
+
     private val clock = SimpleDateFormat("HH:mm:ss", Locale.US)
 
     /** Why checks are paused right now (the app's own camera screen, trusted Wi-Fi or earphones), or null if they aren't. */
@@ -289,6 +313,8 @@ class GuardService : LifecycleService() {
      * [GuardPolicy.afterCheck] for the checks and by [GuardPolicy.earphonesLost] for the earphones.
      */
     private fun lock(why: String) {
+        // Nothing is called a lock on a phone that has none of its own.
+        if (stopIfPhoneHasNoLock()) return
         Stats.update { it.copy(locks = it.locks + 1) }
         if (LockAdmin.lockNow(this)) {
             Stats.log("Locked: $why")

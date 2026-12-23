@@ -75,6 +75,14 @@ won't expect.
   `DevicePolicyManager.lockNow()`. After that lock, Android usually asks for your PIN or
   password rather than face or fingerprint. A device admin app also can't be uninstalled
   until it's deactivated.
+  The lock rests on the phone's own PIN, pattern or password: on a phone without one,
+  locking only turns the screen off. So setup asks for one, and protection does not run
+  without it. If it is removed while protection is on, protection stops and the "Face
+  Security is off" notification says why. It starts again when the phone has a lock and you
+  open the app. On such a phone the app does not lock when it is opened or when its lock
+  permission is removed either. It shows its setup screen, which has a button to switch
+  protection off. To remove the app from there, switch protection off, then deactivate Face
+  Security in Settings → Device admin apps.
 
 ## Defaults
 
@@ -97,7 +105,8 @@ strictness. It shows single pictures, so it can still differ from a check, which
   importance ("Face Security is active"), but it's there in the shade.
 - **After a reboot** Android doesn't allow a camera service to start in the background
   (Android 14+), so the app posts a "Tap to turn protection back on" notification. Opening
-  the app also re-arms it.
+  the app also re-arms it. On a phone with no PIN, pattern or password the notification says
+  that instead, and protection stays off until the phone has one.
 - **Someone who knows it's there** can force-stop the app or deactivate its device admin
   from Settings.
 

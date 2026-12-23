@@ -7,6 +7,8 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.app.KeyguardManager
+import android.app.admin.DevicePolicyManager
+import android.content.ActivityNotFoundException
 import android.os.Bundle
 import android.os.SystemClock
 import androidx.lifecycle.Lifecycle
@@ -92,12 +94,13 @@ class MainActivity : ComponentActivity() {
      * With protection on, opening the app locks the phone first, so whoever has it must unlock
      * it (PIN, password, or your usual unlock) before they can change settings or turn it off.
      * Once unlocked, the app stays open; after leaving it for more than [GRACE_MS] it locks again.
+     * Not on a phone without a lock of its own, where that would stop nobody.
      *
      * It locks at most once per opening: after a lock it only waits for the phone to be unlocked,
      * so it can never lock again right after you enter your code.
      */
     private fun checkGate() {
-        val protectedNow = Prefs(this).armed && LockAdmin.isEnabled(this)
+        val protectedNow = Setup.guardsItsSettings(Prefs(this).armed, LockAdmin.isEnabled(this), LockAdmin.phoneHasLock(this))
         val km = getSystemService(KeyguardManager::class.java)
         val now = SystemClock.elapsedRealtime()
         val lockPending = lockRequestedAt != 0L && now - lockRequestedAt < LOCK_VALID_MS
@@ -151,12 +154,19 @@ class MainActivity : ComponentActivity() {
         fun hasNotifications(c: Context) = Build.VERSION.SDK_INT < 33 ||
             ContextCompat.checkSelfPermission(c, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
-        fun isReady(c: Context) =
-            hasCamera(c) && FaceStore(c).hasFace() && LockAdmin.isEnabled(c)
+        /** What protection needs, as it stands now. */
+        internal fun setup(c: Context) = Setup(
+            camera = hasCamera(c),
+            face = FaceStore(c).hasFace(),
+            lockPermission = LockAdmin.isEnabled(c),
+            phoneLock = LockAdmin.phoneHasLock(c),
+        )
+
+        fun isReady(c: Context) = setup(c).ready
 
         /** Starts protection if it is switched on, set up and not running yet. Call while the app is on screen. */
         fun startGuardIfNeeded(c: Context) {
-            if (Prefs(c).armed && isReady(c) && !Stats.state.value.running) GuardService.start(c)
+            if (setup(c).startsGuard(Prefs(c).armed, Stats.state.value.running)) GuardService.start(c)
         }
     }
 }
@@ -174,6 +184,7 @@ private fun App(resumeTick: Int) {
     val context = LocalContext.current
     val screens = MainActivity.screens
     var tick by remember { mutableIntStateOf(0) }
+    var switched by remember { mutableIntStateOf(0) }
 
     when (val screen = screens.screen) {
         Screen.Enroll, Screen.AddAngle -> {
@@ -203,10 +214,15 @@ private fun App(resumeTick: Int) {
         Screen.Home -> {
             // Read both ticks so state is re-read after resume or enrollment.
             val key = resumeTick + tick
-            val ready = remember(key) { MainActivity.isReady(context) }
+            // Also when the guard starts or stops, and when the switch is tapped: what was read
+            // when the app came to the front may be out of date, and the guard stops by itself
+            // when the phone loses its lock.
+            val running = Stats.state.collectAsState().value.running
+            val ready = remember(key, running, switched) { MainActivity.isReady(context) }
             if (!ready) SetupScreen(key, onEnroll = { screens.open(Screen.Enroll) })
             else HomeScreen(
                 key,
+                onSwitched = { switched++ },
                 onEnroll = { screens.open(Screen.Enroll) },
                 onAddAngle = { screens.open(Screen.AddAngle) },
                 onTest = { screens.open(Screen.Test) },
@@ -249,8 +265,10 @@ private fun SetupScreen(key: Int, onEnroll: () -> Unit) {
     val notifications = remember(key, permTick) { MainActivity.hasNotifications(context) }
     val stored = remember(key) { FaceStore(context).read() }
     val face = stored is StoredFace.Samples
-    val faceNote = remember(key) { stored.setupNote(Prefs(context).armed) }
+    var armed by remember(key) { mutableStateOf(Prefs(context).armed) }
+    val faceNote = remember(key, armed) { stored.setupNote(armed) }
     val admin = remember(key) { LockAdmin.isEnabled(context) }
+    val phoneLock = remember(key) { LockAdmin.phoneHasLock(context) }
     val askPermissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         permTick++
     }
@@ -298,11 +316,41 @@ private fun SetupScreen(key: Int, onEnroll: () -> Unit) {
                 )
             }) { Text("Open App info") }
         }
+        Step(4, "Give the phone a screen lock", phoneLock, Setup.phoneLockStep(phoneLock), "Set a screen lock") {
+            openScreenLockSettings(context)
+        }
+        if (armed) {
+            // This screen shows instead of the main one, so the switch has to be in reach here too.
+            Text("Protection is switched on, but it cannot work until every step above is done.")
+            OutlinedButton(onClick = {
+                Prefs(context).armed = false
+                armed = false
+                GuardService.stop(context)
+                Notifications.cancel(context, Notifications.ID_REARM)
+            }) { Text("Switch protection off") }
+        }
+    }
+}
+
+/** Opens Android's page for choosing the phone's lock, or the nearest page this phone has. */
+private fun openScreenLockSettings(context: Context) {
+    val pages = listOf(DevicePolicyManager.ACTION_SET_NEW_PASSWORD, Settings.ACTION_SECURITY_SETTINGS, Settings.ACTION_SETTINGS)
+    for (page in pages) {
+        // Not every phone has every page, or lets an app open it: try the next.
+        val opened = try {
+            context.startActivity(Intent(page))
+            true
+        } catch (e: ActivityNotFoundException) {
+            false
+        } catch (e: SecurityException) {
+            false
+        }
+        if (opened) return
     }
 }
 
 @Composable
-private fun HomeScreen(key: Int, onEnroll: () -> Unit, onAddAngle: () -> Unit, onTest: () -> Unit) {
+private fun HomeScreen(key: Int, onSwitched: () -> Unit, onEnroll: () -> Unit, onAddAngle: () -> Unit, onTest: () -> Unit) {
     val context = LocalContext.current
     val prefs = remember { Prefs(context) }
     val stats by Stats.state.collectAsState()
@@ -325,7 +373,9 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onAddAngle: () -> Unit, o
                 Switch(checked = armed, onCheckedChange = {
                     armed = it
                     prefs.armed = it
-                    if (it) GuardService.start(context) else GuardService.stop(context)
+                    // What this screen read when it opened may be out of date, so look again before starting.
+                    if (!it) GuardService.stop(context) else if (MainActivity.isReady(context)) GuardService.start(context)
+                    onSwitched()
                 })
             }
         }

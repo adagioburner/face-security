@@ -1568,4 +1568,33 @@ class GuardPolicyTest {
         assertTrue(GuardPolicy.skipCameraInDark(true, 0f, dim))
         assertFalse(GuardPolicy.skipCameraInDark(true, 0f, check(dim, looked.outcome, looked.light).session))
     }
+
+    // The phone's own lock
+
+    @Test
+    fun `a phone with a lock of its own gives the guard no reason to stop`() {
+        assertNull(GuardPolicy.stopsBecause(phoneHasLock = true))
+    }
+
+    @Test
+    fun `on a phone without one the guard stops, and the log says why`() {
+        assertEquals(
+            "Stopped: the phone has no PIN, pattern or password, so locking would only turn the screen off",
+            GuardPolicy.stopsBecause(phoneHasLock = false),
+        )
+    }
+
+    @Test
+    fun `the notification that protection is off asks for a tap on a phone with a lock`() {
+        assertEquals("Tap to turn protection back on.", GuardPolicy.offNotice(phoneHasLock = true))
+    }
+
+    @Test
+    fun `on a phone without one it says so, and asks for a lock first`() {
+        assertEquals(
+            "The phone has no PIN, pattern or password, so locking would only turn the screen off. " +
+                "Set one, then tap to turn protection back on.",
+            GuardPolicy.offNotice(phoneHasLock = false),
+        )
+    }
 }

@@ -2,6 +2,8 @@ package io.github.adagioburner.facesecurity
 
 import io.github.adagioburner.facesecurity.UnlockTracker.Return
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -25,7 +27,7 @@ class GuardJourneyTest {
     private val owner = CheckOutcome.Match(0.71f)
 
     /** A phone whose screen and lock screen follow a script. */
-    private class Phone(val hasPin: Boolean = true) {
+    private class Phone(var hasPin: Boolean = true) {
         private data class Shown(val screenOn: Boolean = true, val lockScreen: Boolean = false, val asksForPin: Boolean = false)
 
         private val shown = sortedMapOf(0L to Shown())
@@ -86,6 +88,29 @@ class GuardJourneyTest {
         val warnings = mutableListOf<String>()
         private var heardUpTo = -1L
 
+        /** The guard has stopped itself. */
+        var stopped = false
+
+        /**
+         * The service's look at the phone's own lock. The service makes it before it starts, at
+         * the top of every pass of its loop, and before every lock. Here a test calls it where a
+         * pass would begin, and [check] and the earphone steps call it before they lock. Without a
+         * PIN the guard stops. Returns whether it has stopped.
+         */
+        fun stopIfPhoneHasNoLock(): Boolean {
+            if (stopped) return true
+            log += GuardPolicy.stopsBecause(phone.hasPin) ?: return false
+            stopped = true
+            return true
+        }
+
+        /** What the service does with a lock that was decided: on a phone with no PIN it stops instead. Returns why the phone is locked now, or null. */
+        private fun lock(why: String?, at: Long): String? {
+            if (why == null || stopIfPhoneHasNoLock()) return null
+            tracker.lockedByApp(at)
+            return why
+        }
+
         /**
          * The phone is found out of use at [from]. Waits until it is in use again, applies the
          * verdict to the session, and returns the verdict and the time it came.
@@ -110,16 +135,19 @@ class GuardJourneyTest {
             error("the guard never got a verdict")
         }
 
-        /** A check at [at] that sees [outcome]. Returns why the phone is locked now, or null. */
+        /**
+         * A check at [at] that sees [outcome]. Returns why the phone is locked now, or null. On a
+         * phone with no PIN nothing is locked: a check that would lock stops the guard instead.
+         */
         fun check(at: Long, outcome: CheckOutcome, light: Float? = 120f): String? {
+            assertFalse("the guard has stopped", stopped)
             assertTrue("the check at $at is due", session.state.dueAtMs <= at)
             val checked = GuardPolicy.afterCheck(session, outcome, light, settings, at)
             session = checked.session
             log += checked.log
             checked.warn?.let { warnings += it }
             if (checked.allClear) warnings.clear()
-            if (checked.step.lock != null) tracker.lockedByApp(at)
-            return checked.step.lock
+            return lock(checked.step.lock, at)
         }
 
         // Earphones: begin
@@ -155,8 +183,7 @@ class GuardJourneyTest {
             session = step.session
             step.log?.let { log += it }
             step.timer?.let { earphoneTimers += (at + it.inMs) to it.unlockedAtMs }
-            if (step.lock != null) tracker.lockedByApp(at)
-            return step.lock
+            return lock(step.lock, at)
         }
 
         // Earphones: end
@@ -385,12 +412,38 @@ class GuardJourneyTest {
     }
 
     @Test
-    fun `on a phone with no PIN, turning the screen on is never an unlock`() {
-        val phone = Phone(hasPin = false)
+    fun `with Smart Lock, a long time with the screen off is no unlock either, and the second miss locks`() {
+        val phone = Phone()
         val guard = Guard(phone)
         assertNull(guard.check(30_000, stranger))
 
         phone.screenOff(33_000)
+        phone.lockScreenUp(33_050, asksForPin = false)
+        phone.sleeps(35_000, 900_000)
+        phone.screenOn(900_000)
+        phone.lockScreenGone(900_400)
+        val (verdict, at) = guard.waitUntilInUse(33_000)
+
+        assertEquals(Return.LongBreak, verdict.back)
+        assertEquals(1, guard.session.state.misses)
+        assertNull("the light of a quarter of an hour ago means nothing", guard.session.state.prevLight)
+        assertEquals("unrecognized face", guard.check(at + 100, stranger))
+    }
+
+    @Test
+    fun `on a phone with no PIN, turning the screen on is never an unlock`() {
+        // The guard does not run on a phone with no PIN, and a PIN that is removed while the phone
+        // is in use stops it at the next pass. So it can wait on such a phone only if the PIN goes
+        // while the phone is out of use, which nobody can do by hand. The tracker's rule for that
+        // phone is kept, and this is the one journey through it.
+        val phone = Phone()
+        val guard = Guard(phone)
+        assertFalse(guard.stopIfPhoneHasNoLock())
+        assertNull(guard.check(30_000, stranger))
+
+        phone.screenOff(33_000)
+        assertFalse("the pass that the screen going off begins still finds the PIN", guard.stopIfPhoneHasNoLock())
+        phone.hasPin = false
         phone.lockScreenUp(33_050, asksForPin = false)
         phone.sleeps(35_000, 900_000)
         phone.screenOn(900_000)
@@ -400,7 +453,74 @@ class GuardJourneyTest {
         assertEquals(Return.LongBreak, verdict.back)
         assertEquals(1, guard.session.state.misses)
         assertNull("the light of a quarter of an hour ago means nothing", guard.session.state.prevLight)
-        assertEquals("unrecognized face", guard.check(900_500, stranger))
+        // The pass that follows finds the phone without a PIN: the guard stops, and checks no more.
+        assertTrue(guard.stopIfPhoneHasNoLock())
+        assertEquals(noPinLine, guard.log.last())
+    }
+
+    private val noPinLine = "Stopped: the phone has no PIN, pattern or password, so locking would only turn the screen off"
+
+    @Test
+    fun `a guard that is started on a phone with no PIN stops before it does anything`() {
+        val guard = Guard(Phone(hasPin = false))
+
+        assertTrue(guard.stopIfPhoneHasNoLock())
+        assertEquals(listOf(noPinLine), guard.log)
+    }
+
+    @Test
+    fun `when the PIN is removed while the guard runs, it stops at its next pass and says so once`() {
+        val phone = Phone()
+        val guard = Guard(phone)
+        assertFalse(guard.stopIfPhoneHasNoLock())
+        assertNull(guard.check(30_000, owner))
+        assertFalse(guard.stopIfPhoneHasNoLock())
+        assertFalse(guard.stopped)
+
+        phone.hasPin = false
+        assertTrue(guard.stopIfPhoneHasNoLock())
+        assertTrue(guard.stopIfPhoneHasNoLock())
+
+        assertEquals(1, guard.log.count { it == noPinLine })
+    }
+
+    @Test
+    fun `a stranger's check that would lock right after the PIN was removed stops the guard instead`() {
+        val phone = Phone()
+        val guard = Guard(phone)
+        assertFalse(guard.stopIfPhoneHasNoLock())
+        assertNull(guard.check(30_000, stranger))
+        // The pass for the retry has looked, and the PIN goes while it waits for the check.
+        assertFalse(guard.stopIfPhoneHasNoLock())
+        phone.hasPin = false
+
+        assertNull("nothing is called a lock", guard.check(35_000, stranger))
+        assertTrue(guard.stopped)
+        assertEquals(noPinLine, guard.log.last())
+    }
+
+    @Test
+    fun `earphones lost right after the PIN was removed stop the guard instead of locking`() {
+        val phone = Phone()
+        val guard = Guard(phone)
+        assertFalse(guard.stopIfPhoneHasNoLock())
+        phone.hasPin = false
+
+        assertNull("nothing is called a lock", guard.earphonesLost(30_000, mapOf("AA:01" to "Buds")))
+        assertTrue(guard.stopped)
+        assertEquals(noPinLine, guard.log.last())
+    }
+
+    @Test
+    fun `with the PIN in place the same two misses and the same earphones lock`() {
+        val guard = Guard(Phone())
+        assertNull(guard.check(30_000, stranger))
+        assertEquals("unrecognized face", guard.check(35_000, stranger))
+        assertFalse(guard.stopped)
+
+        val other = Guard(Phone())
+        assertNotNull(other.earphonesLost(30_000, mapOf("AA:01" to "Buds")))
+        assertFalse(other.stopped)
     }
 
     @Test

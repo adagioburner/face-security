@@ -234,6 +234,24 @@ internal object GuardPolicy {
         val allClear: Boolean = false,
     )
 
+    private const val NO_PHONE_LOCK = "the phone has no PIN, pattern or password, so locking would only turn the screen off"
+
+    /**
+     * The log line of a guard that stops because it cannot run on this phone, or null if it can.
+     * To be asked before the guard starts, on every pass of its loop, and before every lock.
+     *
+     * The app's lock rests on the phone's own. Without a PIN, pattern or password, locking only
+     * turns the screen off, and whoever holds the phone turns it on again with a fresh start. A
+     * guard that went on like that would protect nothing and show itself as on. So it stops, and
+     * says why.
+     */
+    fun stopsBecause(phoneHasLock: Boolean): String? = if (phoneHasLock) null else "Stopped: $NO_PHONE_LOCK"
+
+    /** What the "Face Security is off" notification says: what it takes to turn protection back on. */
+    fun offNotice(phoneHasLock: Boolean): String =
+        if (phoneHasLock) "Tap to turn protection back on."
+        else "${NO_PHONE_LOCK.replaceFirstChar { it.uppercaseChar() }}. Set one, then tap to turn protection back on."
+
     /** A drop from normal light to near darkness between two checks. */
     fun suddenDark(before: Float?, now: Float?): Boolean =
         before != null && now != null && before >= LIGHT_NORMAL && now <= LIGHT_DARK && now * LIGHT_DROP_RATIO <= before

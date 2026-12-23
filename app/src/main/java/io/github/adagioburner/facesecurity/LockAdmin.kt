@@ -1,5 +1,6 @@
 package io.github.adagioburner.facesecurity
 
+import android.app.KeyguardManager
 import android.app.admin.DeviceAdminReceiver
 import android.app.admin.DevicePolicyManager
 import android.content.ComponentName
@@ -13,9 +14,11 @@ class LockAdmin : DeviceAdminReceiver() {
      * Someone is trying to switch Face Security off in Settings → Device admin apps. With
      * protection on, lock right away. To remove it yourself, turn protection off in the app first
      * (the app asks you to unlock), or use its "Turn off and uninstall" button.
+     *
+     * Not on a phone without a lock of its own, where that would only turn the screen off.
      */
     override fun onDisableRequested(context: Context, intent: Intent): CharSequence {
-        if (Prefs(context).armed) {
+        if (Setup.guardsItsSettings(Prefs(context).armed, lockPermission = true, phoneLock = phoneHasLock(context))) {
             Stats.log("Locked: someone tried to remove the lock permission")
             lockNow(context)
         }
@@ -28,6 +31,12 @@ class LockAdmin : DeviceAdminReceiver() {
         private fun dpm(context: Context) = context.getSystemService(DevicePolicyManager::class.java)
 
         fun isEnabled(context: Context): Boolean = dpm(context).isAdminActive(component(context))
+
+        /**
+         * Whether the phone has a PIN, pattern or password. [lockNow] rests on it: on a phone
+         * without one it only turns the screen off.
+         */
+        fun phoneHasLock(context: Context): Boolean = context.getSystemService(KeyguardManager::class.java).isDeviceSecure
 
         /** Returns false if the app isn't an active device admin. Call it on the main thread. */
         fun lockNow(context: Context): Boolean {
