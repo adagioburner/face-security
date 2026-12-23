@@ -40,6 +40,9 @@ class GuardService : LifecycleService() {
         data class Mismatch(val score: Float) : Outcome
         data class NoFace(val reason: String) : Outcome
         data class Skipped(val reason: String) : Outcome
+
+        /** One of the app's camera screens had the camera or took it, so the check says nothing. */
+        data object Interrupted : Outcome
     }
 
     private lateinit var prefs: Prefs
@@ -121,6 +124,7 @@ class GuardService : LifecycleService() {
         var pausedFor: String? = null
         var prevLight: Float? = null // brightness at the previous check, while continuously unlocked
         var delayMs = prefs.intervalSec * 1000L
+        wake.tryReceive() // forget an event from before this service started
         while (true) {
             if (!isUnlockedAndOn()) {
                 // Locked or screen off: reset and wait until someone unlocks.
@@ -146,11 +150,13 @@ class GuardService : LifecycleService() {
             val reason = pauseReason()
             val trusted = reason != null
             if (reason != pausedFor) {
+                val wasAppCamera = pausedFor == PAUSE_APP_CAMERA
                 pausedFor = reason
                 Stats.update { it.copy(paused = trusted) }
                 Stats.log(if (reason != null) "Paused: $reason" else "Resumed checks")
-                // Check soon after resuming instead of waiting a full interval.
-                if (!trusted) delayMs = minOf(delayMs, RESUME_CHECK_MS)
+                // Check soon after resuming instead of waiting a full interval. After one of the
+                // app's own camera screens there is no hurry: whoever used it got past the app's lock.
+                if (!trusted && !wasAppCamera) delayMs = minOf(delayMs, RESUME_CHECK_MS)
             }
             if (trusted) {
                 misses = 0
@@ -186,6 +192,14 @@ class GuardService : LifecycleService() {
 
             phase("checking")
             val outcome = withTimeoutOrNull(CHECK_TIMEOUT_MS) { check() } ?: Outcome.Skipped("check took too long")
+            if (outcome is Outcome.Interrupted) {
+                // One of the app's camera screens had the camera or took it during the check. What
+                // the check saw, if anything, is incomplete and counts for nothing. The next check
+                // waits a full interval, as after any visit to those screens.
+                Stats.log("Check interrupted: the app is using the camera")
+                delayMs = n
+                continue
+            }
             // Sudden darkness: normal light at the previous check, near-dark now, the screen
             // stayed unlocked in between, and the face wasn't confirmed. Lock right away.
             if (outcome !is Outcome.Skipped) {
@@ -244,6 +258,7 @@ class GuardService : LifecycleService() {
                     Stats.log("Skipped (${o.reason})")
                     delayMs = n
                 }
+                is Outcome.Interrupted -> Unit // handled right after the check
             }
         }
     }
@@ -257,8 +272,9 @@ class GuardService : LifecycleService() {
     private fun suddenDark(before: Float?, now: Float?): Boolean =
         before != null && now != null && before >= LIGHT_NORMAL && now <= LIGHT_DARK && now * LIGHT_DROP_RATIO <= before
 
-    /** Why checks are paused right now (trusted Wi-Fi or earphones), or null if they aren't. */
+    /** Why checks are paused right now (the app's own camera screen, trusted Wi-Fi or earphones), or null if they aren't. */
     private fun pauseReason(): String? {
+        if (handover.appHasCamera) return PAUSE_APP_CAMERA
         if (TrustedWifi.onTrusted(this)) return "on trusted Wi-Fi"
         TrustedEarphones.connectedTrusted(this)?.let { return "trusted earphones connected (${it.name})" }
         return null
@@ -341,9 +357,15 @@ class GuardService : LifecycleService() {
             }
         }
 
+        var undisturbed = true
         val outcome = try {
-            val provider = FrameSource.bind(this, this, analysis)
+            val provider = FrameSource.provider(this)
+            // This runs on the main thread, like the app's screens, and nothing suspends between
+            // getting the turn and the bind. So a camera screen can't open in between and lose its
+            // camera. If one opens later, the check ends at once and lets go of the camera.
+            val turn = handover.beginCheck { result.complete(null) } ?: return Outcome.Interrupted
             try {
+                FrameSource.bind(provider, this, analysis)
                 val r = withTimeoutOrNull(WARMUP_MS + LOOK_MS + SETTLE_MS + LOOK_AFTER_SETTLE_MS + 1500) { result.await() }
                     ?: best.get()?.first ?: lastNoFace.get()
                 when (r) {
@@ -356,13 +378,15 @@ class GuardService : LifecycleService() {
                     null -> Outcome.Skipped(if (frames.get() == 0) "camera busy or unavailable" else "timeout")
                 }
             } finally {
-                provider.unbind(analysis)
+                if (provider.isBound(analysis)) provider.unbind(analysis)
+                undisturbed = handover.endCheck(turn)
             }
         } catch (e: Exception) {
             Outcome.Skipped("camera error: ${e.javaClass.simpleName}")
         }
         result.complete(null)
         analysis.clearAnalyzer()
+        if (!undisturbed) return Outcome.Interrupted
         val ms = SystemClock.elapsedRealtime() - start
         Stats.update { it.copy(checks = it.checks + 1, cameraMs = it.cameraMs + ms) }
         lastLight = light.get()
@@ -373,6 +397,7 @@ class GuardService : LifecycleService() {
         /** Shared so the UI can nudge the running service when settings change. */
         private val wake = Channel<String>(Channel.CONFLATED)
         private const val EVENT_SETTINGS = "settings"
+        private const val EVENT_APP_CAMERA = "app camera" // wakes the loop, but is no reason to check sooner
         private const val RESUME_CHECK_MS = 3000L
         private const val POLL_MS = 5000L
         private const val UNLOCK_GRACE_MS = 10_000L
@@ -388,6 +413,14 @@ class GuardService : LifecycleService() {
         fun settingsChanged() {
             wake.trySend(EVENT_SETTINGS)
         }
+
+        private const val PAUSE_APP_CAMERA = "the app is using the camera"
+
+        /** Shares the camera between the app's own camera screens and the checks. */
+        private val handover = CameraHandover { wake.trySend(EVENT_APP_CAMERA) }
+
+        /** Called by the app, on the main thread, when one of its camera screens opens or the last one closes. */
+        fun setAppHasCamera(on: Boolean) = handover.setAppHasCamera(on)
 
         private const val WARMUP_MS = 300L // let auto-exposure settle
         private const val LOOK_MS = 1500L

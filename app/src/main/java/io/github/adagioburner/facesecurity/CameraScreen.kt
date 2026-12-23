@@ -131,7 +131,7 @@ fun CameraScreen(mode: CameraMode, adding: Boolean = false, onFinished: (List<Fl
         }
         scope.launch {
             try {
-                FrameSource.bind(context, lifecycleOwner, preview, analysis)
+                FrameSource.bind(FrameSource.provider(context), lifecycleOwner, preview, analysis)
                 zoomInfo = FrameSource.zoomInfo
                 status = if (mode == CameraMode.Enroll) PROMPTS[0] else "Looking…"
             } catch (e: Throwable) {
@@ -140,7 +140,12 @@ fun CameraScreen(mode: CameraMode, adding: Boolean = false, onFinished: (List<Fl
         }
         onDispose {
             analysis.clearAnalyzer()
-            runCatching { ProcessCameraProvider.getInstance(context).get().unbindAll() }
+            // Only this screen's own use, and only if it still has it: a background check may
+            // already have the camera again.
+            runCatching {
+                val provider = ProcessCameraProvider.getInstance(context).get()
+                for (useCase in listOf(preview, analysis)) if (provider.isBound(useCase)) provider.unbind(useCase)
+            }
             worker.execute { engine.close() }
             worker.shutdown()
         }

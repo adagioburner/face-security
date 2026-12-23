@@ -76,13 +76,15 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         resumeTick++
         // Opening the app (or tapping the re-arm notification) is the moment Android lets us start the camera service.
-        if (Prefs(this).armed && isReady(this) && !Stats.state.value.running) GuardService.start(this)
+        startGuardIfNeeded(this)
         checkGate()
     }
 
     override fun onStop() {
         super.onStop()
         if (gateOpen) leftAt = SystemClock.elapsedRealtime()
+        // A camera screen does not stay open behind another app or a dark screen, so checks go on.
+        screens.appStopped()
     }
 
     /**
@@ -139,6 +141,9 @@ class MainActivity : ComponentActivity() {
         private const val LOCK_VALID_MS = 120_000L // a lock older than this no longer counts for opening
         private var leftAt = Long.MAX_VALUE
 
+        /** Which screen shows. Like the gate, it outlives the activity, so nothing can leave the camera claimed. */
+        internal val screens = AppScreens(GuardService::setAppHasCamera)
+
         fun hasCamera(c: Context) =
             ContextCompat.checkSelfPermission(c, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
 
@@ -147,6 +152,11 @@ class MainActivity : ComponentActivity() {
 
         fun isReady(c: Context) =
             hasCamera(c) && FaceStore(c).hasFace() && LockAdmin.isEnabled(c)
+
+        /** Starts protection if it is switched on, set up and not running yet. Call while the app is on screen. */
+        fun startGuardIfNeeded(c: Context) {
+            if (Prefs(c).armed && isReady(c) && !Stats.state.value.running) GuardService.start(c)
+        }
     }
 }
 
@@ -158,18 +168,16 @@ private fun LockedScreen() {
     }
 }
 
-private enum class Screen { Home, Enroll, AddAngle, Test }
-
 @Composable
 private fun App(resumeTick: Int) {
     val context = LocalContext.current
-    var screen by remember { mutableStateOf(Screen.Home) }
+    val screens = MainActivity.screens
     var tick by remember { mutableIntStateOf(0) }
 
-    when (screen) {
+    when (val screen = screens.screen) {
         Screen.Enroll, Screen.AddAngle -> {
             val adding = screen == Screen.AddAngle
-            BackHandler { screen = Screen.Home }
+            BackHandler { screens.close() }
             CameraScreen(
                 mode = CameraMode.Enroll,
                 adding = adding,
@@ -180,32 +188,27 @@ private fun App(resumeTick: Int) {
                         store.save(if (adding) (store.load() + samples).takeLast(FaceStore.MAX_SAMPLES) else samples)
                     }
                     tick++
-                    screen = Screen.Home
-                    if (Prefs(context).armed && MainActivity.isReady(context)) GuardService.start(context)
+                    screens.close()
+                    // Protection that was switched on but had no face to go by can start now.
+                    // Otherwise it is already running, or off, and this does nothing.
+                    MainActivity.startGuardIfNeeded(context)
                 },
             )
         }
         Screen.Test -> {
-            BackHandler { screen = Screen.Home }
-            CameraScreen(mode = CameraMode.Test, onFinished = {
-                screen = Screen.Home
-                if (Prefs(context).armed && MainActivity.isReady(context)) GuardService.start(context)
-            })
+            BackHandler { screens.close() }
+            CameraScreen(mode = CameraMode.Test, onFinished = { screens.close() })
         }
         Screen.Home -> {
             // Read both ticks so state is re-read after resume or enrollment.
             val key = resumeTick + tick
             val ready = remember(key) { MainActivity.isReady(context) }
-            val openCamera = { s: Screen ->
-                GuardService.stop(context) // free the camera
-                screen = s
-            }
-            if (!ready) SetupScreen(key, onEnroll = { openCamera(Screen.Enroll) })
+            if (!ready) SetupScreen(key, onEnroll = { screens.open(Screen.Enroll) })
             else HomeScreen(
                 key,
-                onEnroll = { openCamera(Screen.Enroll) },
-                onAddAngle = { openCamera(Screen.AddAngle) },
-                onTest = { openCamera(Screen.Test) },
+                onEnroll = { screens.open(Screen.Enroll) },
+                onAddAngle = { screens.open(Screen.AddAngle) },
+                onTest = { screens.open(Screen.Test) },
             )
         }
     }
