@@ -63,6 +63,8 @@ fun CameraScreen(mode: CameraMode, adding: Boolean = false, onFinished: (List<Fl
     val scope = rememberCoroutineScope()
     val samples = remember { mutableStateListOf<FloatArray>() }
     var status by remember { mutableStateOf("Starting camera…") }
+    // Test: what the detector made of the face in the picture that the status is about.
+    var detectorLine by remember { mutableStateOf("") }
     var frameCount by remember { mutableIntStateOf(0) }
     var zoomInfo by remember { mutableStateOf("") }
     val previewView = remember { PreviewView(context) }
@@ -78,6 +80,7 @@ fun CameraScreen(mode: CameraMode, adding: Boolean = false, onFinished: (List<Fl
         val taken = AtomicInteger(0)
         val frames = AtomicInteger(0)
         val lastLogged = AtomicLong(0)
+        val tally = ReadoutTally()
         val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
         val analysis = FrameSource.analysis()
 
@@ -101,6 +104,7 @@ fun CameraScreen(mode: CameraMode, adding: Boolean = false, onFinished: (List<Fl
                     frameCount = n
                     // While registering, the prompt for the next sample stays above it.
                     status = if (mode == CameraMode.Enroll) "${PROMPTS.getOrElse(taken.get()) { "" }}\n($text)" else text
+                    detectorLine = ""
                 }
                 if (mode == CameraMode.Test && now - lastLogged.get() > 3000) {
                     lastLogged.set(now)
@@ -127,11 +131,16 @@ fun CameraScreen(mode: CameraMode, adding: Boolean = false, onFinished: (List<Fl
                 CameraMode.Test -> {
                     // The face is held to what a check would hold it to, in the light of this picture.
                     val text = TestText.picture(light, exposureChanged, r, enrolled, strictness)
-                    main.post { status = text }
+                    val readout = TestText.readout(exposureChanged, r)
+                    tally.add(exposureChanged, r)
+                    main.post {
+                        status = text
+                        detectorLine = readout ?: ""
+                    }
                     // Also note it in the activity log, at most every few seconds.
                     if (now - lastLogged.get() > 3000) {
                         lastLogged.set(now)
-                        Stats.log("Test: $text")
+                        Stats.log(TestText.logLine(text, readout))
                     }
                 }
             }
@@ -147,6 +156,8 @@ fun CameraScreen(mode: CameraMode, adding: Boolean = false, onFinished: (List<Fl
         }
         onDispose {
             analysis.clearAnalyzer()
+            // How the faces of the whole visit were cut out. The log has only some of its pictures.
+            if (mode == CameraMode.Test) tally.summary()?.let { Stats.log(TestText.logLine(it, null)) }
             // Only this screen's own use, and only if it still has it: a background check may
             // already have the camera again.
             runCatching {
@@ -182,6 +193,8 @@ fun CameraScreen(mode: CameraMode, adding: Boolean = false, onFinished: (List<Fl
             style = MaterialTheme.typography.headlineSmall,
         )
         Text(status, style = MaterialTheme.typography.titleMedium)
+        // Four lines high also when it is empty or short, so that the picture below does not jump.
+        if (mode == CameraMode.Test) Text(detectorLine, style = MaterialTheme.typography.bodySmall, minLines = 4)
         if (mode == CameraMode.Test) Text(TestText.ONE_PICTURE, style = MaterialTheme.typography.bodySmall)
         Text("Frames checked: $frameCount", style = MaterialTheme.typography.bodySmall)
         if (zoomInfo.isNotEmpty()) Text(zoomInfo, style = MaterialTheme.typography.bodySmall)
