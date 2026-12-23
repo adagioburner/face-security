@@ -330,7 +330,7 @@ class GuardService : LifecycleService() {
                 r is FaceResult.Found -> {
                     // Score right away. A match ends the check; otherwise keep looking at a few more
                     // frames and keep the best score, so one bad frame doesn't count as "not you".
-                    val score = FaceEngine.bestScore(r.embedding, enrolled)
+                    val score = FaceMath.bestScore(r.embedding, enrolled)
                     val prev = best.get()
                     if (prev == null || score > prev.second) best.set(r to score)
                     if (score >= thresholdFor(light.get()) || found.incrementAndGet() >= MAX_FACE_FRAMES) result.complete(best.get()!!.first)
@@ -349,7 +349,7 @@ class GuardService : LifecycleService() {
                 when (r) {
                     is FaceResult.Found -> {
                         val score = best.get()?.second
-                            ?: withContext(Dispatchers.Default) { FaceEngine.bestScore(r.embedding, enrolled) }
+                            ?: withContext(Dispatchers.Default) { FaceMath.bestScore(r.embedding, enrolled) }
                         if (score >= thresholdFor(light.get())) Outcome.Match(score) else Outcome.Mismatch(score)
                     }
                     is FaceResult.NoFace -> Outcome.NoFace(r.reason)

@@ -4,6 +4,19 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// CI passes its run number and the commit, so every build has its own version and Android lets a
+// build with a higher number replace one with a lower number. A build on a developer's machine is
+// build 1 of "local".
+val buildNumberText = findProperty("buildNumber") as String?
+val buildNumber = buildNumberText?.toIntOrNull()?.takeIf { it > 0 }
+    ?: if (System.getenv("CI") == null) 1 else throw GradleException("CI must pass a positive buildNumber, got '$buildNumberText'.")
+val gitSha = (findProperty("gitSha") as String?)?.takeIf { it.isNotBlank() } ?: "local"
+
+// GitHub restarts the run number at 1 when the workflow file is renamed or replaced. If that ever
+// happens, raise this to the last version code that was published, so new builds still install
+// over the app on the phone.
+val versionCodeOffset = 0
+
 android {
     namespace = "io.github.adagioburner.facesecurity"
     compileSdk = 35
@@ -12,8 +25,8 @@ android {
         applicationId = "io.github.adagioburner.facesecurity"
         minSdk = 28 // GLOBAL_ACTION_LOCK_SCREEN needs Android 9
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = versionCodeOffset + buildNumber
+        versionName = "0.3.$buildNumber ($gitSha)"
     }
 
     // Release signing comes from environment variables (set from GitHub secrets in CI),

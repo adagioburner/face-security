@@ -113,7 +113,7 @@ fun CameraScreen(mode: CameraMode, adding: Boolean = false, onFinished: (List<Fl
                 CameraMode.Test -> {
                     val text = when (r) {
                         is FaceResult.Found -> {
-                            val score = FaceEngine.bestScore(r.embedding, enrolled)
+                            val score = FaceMath.bestScore(r.embedding, enrolled)
                             "Score %.2f: %s (strictness %.2f)".format(
                                 score, if (score >= threshold) "recognized as you" else "NOT recognized", threshold,
                             )

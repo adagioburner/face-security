@@ -476,8 +476,15 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onAddAngle: () -> Unit, o
                 Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
             )
         }) { Text("Turn off and uninstall") }
+
+        val version = remember { appVersion(context) }
+        Text("Version $version", style = MaterialTheme.typography.bodySmall)
     }
 }
+
+/** The installed build's version, which CI stamps with its build number and commit. */
+private fun appVersion(context: Context): String =
+    context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "unknown"
 
 @Composable
 private fun SettingSlider(

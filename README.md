@@ -74,7 +74,16 @@ Use **Test recognition** in the app to see your own scores, then set strictness 
 ## Building
 
 Open the project in Android Studio and run it, or `./gradlew assembleDebug`.
-Every push builds a debug APK in GitHub Actions; download it from the run's artifacts.
+`./gradlew testDebugUnitTest` runs the unit tests; they need no phone.
+
+GitHub Actions runs the tests, lint and a build for every pull request, and the APKs are in the
+run's artifacts. A build of `main`, after a merge or started by hand, also publishes the signed
+APK to the [`latest` release](../../releases/tag/latest). Builds of other branches don't publish.
+
+Each CI build has its own version, `0.3.<build number> (<commit>)`, shown at the bottom of the
+app's main screen. Android installs a build over one with a lower build number that was signed
+with the same key. To go back to a lower number, for example from a pull request's build to an
+older `latest`, uninstall first, which also removes the registered face.
 
 ### Installing a sideloaded build
 
@@ -85,4 +94,11 @@ If so, open **App info → ⋮ → Allow restricted settings**, then tap Activat
 
 CI builds a signed release APK when these repository secrets are set:
 `SIGNING_KEYSTORE_BASE64`, `SIGNING_STORE_PASSWORD`, `SIGNING_KEY_ALIAS`, `SIGNING_KEY_PASSWORD`.
-Without them it only builds the debug APK.
+Without them it only builds the debug APK and publishes nothing. The key is never stored in the
+repository.
+
+## Contributing
+
+Changes go through pull requests against `main`: one topic each, with unit tests for logic
+changes, green CI and an independent review before merging. [CLAUDE.md](CLAUDE.md) has the
+details.
