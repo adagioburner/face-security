@@ -11,7 +11,7 @@ class CheckFramesTest {
     private val frames = CheckFrames(threshold = 0.45f, dimThreshold = 0.30f)
 
     private fun CheckFrames.outcome() = result().outcome
-    private val CheckFrames.light get() = result().light
+    private val CheckFrames.lightOfCheck get() = result().light
 
     /** A frame at [t] with a face in it. Returns whether the check has seen enough. */
     private fun face(t: Long, score: Float, light: Float = 120f, of: CheckFrames = frames): Boolean {
@@ -46,7 +46,7 @@ class CheckFramesTest {
     @Test
     fun `with no frame at all, the camera was busy or unavailable`() {
         assertEquals(CheckOutcome.Skipped("camera busy or unavailable"), frames.outcome())
-        assertNull(frames.light)
+        assertNull(frames.lightOfCheck)
         assertEquals(Looked.NO_FRAME, frames.result())
     }
 
@@ -282,7 +282,7 @@ class CheckFramesTest {
         exposureRaised(400, light = 20f)
         // Brighter once the exposure is raised: the normal strictness applies.
         assertFalse(face(1_100, score = 0.35f, light = 60f))
-        assertEquals(60f, frames.light)
+        assertEquals(60f, frames.lightOfCheck)
         assertEquals(CheckOutcome.Mismatch(0.35f), frames.outcome())
     }
 
@@ -290,7 +290,7 @@ class CheckFramesTest {
     fun `a very dim picture is judged by the dim strictness`() {
         assertTrue(face(400, score = 0.35f, light = 24.9f))
         assertEquals(CheckOutcome.Match(0.35f, veryDim = true), frames.outcome())
-        assertEquals(24.9f, frames.light)
+        assertEquals(24.9f, frames.lightOfCheck)
     }
 
     @Test
@@ -362,15 +362,121 @@ class CheckFramesTest {
     }
 
     @Test
-    fun `as before, the light is that of the last frame measured, also when that frame only changed the exposure`() {
-        // Not right: a check that judged a frame at 120 goes by the 20 of a later frame that was
-        // not judged. The same holds for a frame that went wrong before it was measured.
+    fun `a frame that only changed the exposure leaves the light as it was`() {
+        // It was measured at 20 before the change and was not judged. The check goes by the 120
+        // of the frame it judged, also when a later frame goes wrong before it is measured.
         assertFalse(noFace(400, light = 120f))
         exposureRaised(500, light = 20f)
-        assertEquals(Looked(CheckOutcome.NoFace("no face"), light = 20f), frames.result())
+        assertEquals(Looked(CheckOutcome.NoFace("no face"), light = 120f), frames.result())
         assertTrue(frames.begin(1_300))
         assertFalse(frames.saw(1_300, CheckFrames.Seen.Failed("IllegalStateException: Image is already closed")))
-        assertEquals(Looked(CheckOutcome.Failed("IllegalStateException: Image is already closed"), light = 20f), frames.result())
+        assertEquals(Looked(CheckOutcome.Failed("IllegalStateException: Image is already closed"), light = 120f), frames.result())
+    }
+
+    @Test
+    fun `a frame that went wrong after one that only changed the exposure has no reading to go by`() {
+        // The 20 was measured before the exposure was raised. Nothing was judged in that light.
+        exposureRaised(400, light = 20f)
+        assertTrue(frames.begin(1_100))
+        assertFalse(frames.saw(1_100, CheckFrames.Seen.Failed("IllegalStateException: Image is already closed")))
+        assertEquals(Looked(CheckOutcome.Failed("IllegalStateException: Image is already closed"), light = null), frames.result())
+    }
+
+    @Test
+    fun `a frame that is still being read when the check is asked leaves the light as it was`() {
+        assertFalse(noFace(400, light = 120f))
+        assertTrue(frames.begin(500))
+        frames.measured(20f)
+        assertEquals(Looked(CheckOutcome.NoFace("no face"), light = 120f), frames.result())
+        // Once it is judged, the check goes by it.
+        assertFalse(frames.saw(500, CheckFrames.Seen.NoFace("face turned away")))
+        assertEquals(Looked(CheckOutcome.NoFace("face turned away"), light = 20f), frames.result())
+    }
+
+    @Test
+    fun `nor does it change the light of a check that failed`() {
+        assertFalse(failed(400, light = 90f))
+        assertTrue(frames.begin(500))
+        frames.measured(5f)
+        assertEquals(Looked(CheckOutcome.Failed("IllegalStateException: boom"), light = 90f), frames.result())
+    }
+
+    @Test
+    fun `a check that has seen enough keeps its light, whatever is reported after`() {
+        assertTrue(face(400, score = 0.60f, light = 120f))
+        frames.measured(5f)
+        assertTrue(frames.saw(500, CheckFrames.Seen.NoFace("no face")))
+        assertEquals(Looked(CheckOutcome.Match(0.60f), light = 120f), frames.result())
+    }
+
+    @Test
+    fun `a frame that is measured and not judged gives no reading to a check that has none`() {
+        // The first frame went wrong before it was measured, so the check has no light. The
+        // second is measured and still being read, and then turns out to change the exposure.
+        val closed = CheckFrames.Seen.Failed("IllegalStateException: Image is already closed")
+        assertTrue(frames.begin(400))
+        assertFalse(frames.saw(400, closed))
+        assertTrue(frames.begin(500))
+        frames.measured(5f)
+        assertEquals(Looked(CheckOutcome.Failed(closed.reason), light = null), frames.result())
+        frames.exposureChanged(500)
+        assertEquals(Looked(CheckOutcome.Failed(closed.reason), light = null), frames.result())
+    }
+
+    @Test
+    fun `nor to a check whose face, or whose frame without one, was not measured`() {
+        // The service measures every frame before it looks for a face, so it does not report these. The rule holds all the same.
+        assertTrue(frames.begin(400))
+        assertFalse(frames.saw(400, CheckFrames.Seen.NoFace("no face")))
+        assertTrue(frames.begin(500))
+        frames.measured(5f)
+        assertEquals(Looked(CheckOutcome.NoFace("no face"), light = null), frames.result())
+
+        val other = CheckFrames(threshold = 0.45f, dimThreshold = 0.30f)
+        assertTrue(other.begin(400))
+        assertFalse(other.saw(400, CheckFrames.Seen.Face(0.35f)))
+        assertTrue(other.begin(500))
+        other.measured(5f)
+        assertEquals(Looked(CheckOutcome.Mismatch(0.35f), light = null), other.result())
+    }
+
+    @Test
+    fun `a bright frame that only lowered the exposure leaves the light as it was`() {
+        // The frame that is not judged can be the brighter one too.
+        exposureRaised(400, light = 20f)
+        assertFalse(noFace(1_100, light = 60f))
+        assertTrue(frames.begin(1_200))
+        frames.measured(200f)
+        assertEquals("still being read", Looked(CheckOutcome.NoFace("no face"), light = 60f), frames.result())
+        frames.exposureChanged(1_200)
+        assertEquals(Looked(CheckOutcome.NoFace("no face"), light = 60f), frames.result())
+    }
+
+    @Test
+    fun `a check whose exposure goes up and down goes by the last frame it judged`() {
+        // A room that reads about 46 at normal exposure and 182 at raised exposure. Nothing goes
+        // wrong: a frame under 45 raises the exposure, the next one is over 110 and lowers it
+        // again, and in between the check judges frames. It runs until it is asked.
+        assertFalse(noFace(400, light = 47f))
+        exposureRaised(500, light = 44f)
+        exposureRaised(1_300, light = 182f) // lowers it again: the camera reports any change the same way
+        assertFalse(noFace(2_100, light = 46f))
+        exposureRaised(2_200, light = 44f)
+        exposureRaised(3_000, light = 185f)
+        assertFalse(noFace(3_800, light = 46f))
+        exposureRaised(3_900, light = 43f)
+        exposureRaised(4_700, light = 185f)
+        assertEquals(Looked(CheckOutcome.NoFace("no face"), light = 46f), frames.result())
+    }
+
+    @Test
+    fun `the light of a frame that was judged is kept when later frames are not measured`() {
+        assertFalse(failed(400, light = 90f))
+        assertTrue(frames.begin(500))
+        assertFalse(frames.saw(500, CheckFrames.Seen.NoFace("no face")))
+        assertTrue(frames.begin(600))
+        assertFalse(frames.saw(600, CheckFrames.Seen.Failed("IllegalStateException: boom")))
+        assertEquals(Looked(CheckOutcome.Failed("IllegalStateException: boom"), light = 90f), frames.result())
     }
 
     @Test
@@ -387,11 +493,12 @@ class CheckFramesTest {
         afterExposure.exposureChanged(400)
         assertTrue(afterExposure.begin(1_100))
         assertFalse(afterExposure.saw(1_100, CheckFrames.Seen.Face(0.35f)))
-        assertEquals(Looked(CheckOutcome.Mismatch(0.35f), light = 20f), afterExposure.result())
+        // No frame of this check was both measured and judged, so it comes with no reading.
+        assertEquals(Looked(CheckOutcome.Mismatch(0.35f), light = null), afterExposure.result())
     }
 
     @Test
-    fun `what the frames add up to comes with the light of the last frame measured`() {
+    fun `what the frames add up to comes with the light of the last frame judged`() {
         assertFalse(noFace(400, light = 90f))
         assertEquals(Looked(CheckOutcome.NoFace("no face"), light = 90f), frames.result())
         assertFalse(failed(500, light = 70f))
@@ -487,7 +594,7 @@ class CheckFramesTest {
     fun `a face that fails in dim light stays failed when the light comes back`() {
         assertFalse(face(400, score = 0.25f, light = 20f))
         assertTrue(noFace(1_801, light = 120f))
-        // The outcome says which strictness the face was held to. The light is that of the last frame.
+        // The outcome says which strictness the face was held to. The light is that of the last frame judged.
         assertEquals(Looked(CheckOutcome.Mismatch(0.25f, veryDim = true), light = 120f), frames.result())
     }
 
@@ -531,7 +638,11 @@ class CheckFramesTest {
         // The camera is covered after the face was seen. The first dark frame only raises the exposure.
         assertFalse(face(400, score = 0.35f, light = 120f))
         exposureRaised(500, light = 8f)
-        assertEquals(Looked(CheckOutcome.Mismatch(0.35f), light = 8f), frames.result())
+        assertEquals(Looked(CheckOutcome.Mismatch(0.35f), light = 120f), frames.result())
+        // The check looks on. The dark frames after the camera has settled are judged, and it goes by their light.
+        assertFalse(noFace(1_250, light = 14f))
+        assertTrue(noFace(2_250, light = 14f))
+        assertEquals(Looked(CheckOutcome.Mismatch(0.35f), light = 14f), frames.result())
     }
 
     @Test
@@ -539,7 +650,7 @@ class CheckFramesTest {
         assertFalse(face(400, score = 0.35f, light = 120f))
         assertTrue(frames.begin(500))
         frames.measured(8f)
-        assertEquals(Looked(CheckOutcome.Mismatch(0.35f), light = 8f), frames.result())
+        assertEquals(Looked(CheckOutcome.Mismatch(0.35f), light = 120f), frames.result())
     }
 
     @Test

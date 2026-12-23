@@ -481,7 +481,7 @@ internal object GuardPolicy {
         val usual = usualStep(state, outcome, light, settings)
         // A lock that was put off is still owed unless this check saw the owner. A check that
         // could not look settles nothing either way, and neither does one that ended without a
-        // picture. A check that failed after the camera got a picture did not see the owner.
+        // picture. A check that failed and has a picture to go by did not see the owner.
         val looked = outcome is CheckOutcome.Mismatch ||
             ((outcome is CheckOutcome.NoFace || outcome is CheckOutcome.Failed) && light != null)
         val owed = usual.lock ?: state.owedLock.takeIf { looked }
@@ -549,7 +549,7 @@ internal object GuardPolicy {
         }
         val shownLight = light ?: -1f
         // Which strictness a face was held to comes with the outcome. The light here is that of
-        // the check's last frame, which need not be the frame the face was in.
+        // the last frame the check judged, which need not be the frame the face was in.
         fun dimLabel(veryDim: Boolean) = if (veryDim) ", dim" else ""
         return when (outcome) {
             is CheckOutcome.Match -> Step(

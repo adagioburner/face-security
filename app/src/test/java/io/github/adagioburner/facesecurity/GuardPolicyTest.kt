@@ -79,8 +79,8 @@ class GuardPolicyTest {
     }
 
     @Test
-    fun `the log calls a face dim when it was held to the dim strictness, not when the check's last frame was dim`() {
-        // The light in the log is that of the check's last frame, which need not be the face's.
+    fun `the log calls a face dim when it was held to the dim strictness, not when the light of the check was dim`() {
+        // The light in the log is that of the last frame the check judged, which need not be the face's.
         assertEquals("Not you (score %.2f, light 20), 1/2".format(0.35f), after(fresh, CheckOutcome.Mismatch(0.35f), light = 20f).log)
         assertEquals("Not you (score %.2f, light 120, dim), 1/2".format(0.25f), after(fresh, CheckOutcome.Mismatch(0.25f, veryDim = true), light = 120f).log)
         assertEquals("You (score %.2f, light 20)".format(0.71f), after(fresh, match, light = 20f).log)
@@ -1198,6 +1198,54 @@ class GuardPolicyTest {
         assertNull(step.log, step.lock)
         assertEquals("Check failed (no picture was judged in time)", step.log)
         assertEquals("the reading from before stands", 60f, step.state.prevLight)
+    }
+
+    @Test
+    fun `a check whose frame went wrong after it raised the exposure does not lock for sudden darkness`() {
+        // The same dim room. This check measured its first frame at 20, raised the exposure, and
+        // the next frame went wrong before it was measured. The 20 was not judged and says nothing.
+        val frames = CheckFrames(threshold = 0.45f, dimThreshold = 0.30f)
+        assertTrue(frames.begin(350))
+        frames.measured(20f)
+        frames.exposureChanged(350)
+        assertTrue(frames.begin(1_100))
+        frames.saw(1_100, CheckFrames.Seen.Failed("IllegalStateException: Image is already closed"))
+        val looked = frames.result()
+        val step = after(state(prevLight = 60f), looked.outcome, looked.light)
+        assertNull(step.log, step.lock)
+        assertEquals("Check failed (IllegalStateException: Image is already closed)", step.log)
+        assertEquals("the reading from before stands", 60f, step.state.prevLight)
+    }
+
+    @Test
+    fun `a camera that is covered in the middle of a check still locks for sudden darkness`() {
+        // Normal light at the check before. This check judges one frame with nobody in it, then
+        // the camera is covered: the first dark frame only raises the exposure, and the dark
+        // frames after that are judged. The face engine finds no face in them. The check goes
+        // by their light and locks.
+        val frames = CheckFrames(threshold = 0.45f, dimThreshold = 0.30f)
+        fun frame(t: Long, light: Float): Boolean {
+            assertTrue(frames.begin(t))
+            frames.measured(light)
+            return frames.saw(t, CheckFrames.Seen.NoFace("no face"))
+        }
+        assertFalse(frame(400, 120f))
+        assertTrue(frames.begin(500))
+        frames.measured(8f)
+        frames.exposureChanged(500)
+        // Asked right here, the check has judged nothing dark yet and goes by the 120. It does
+        // not lock, and it remembers normal light, so the next check locks if it is still dark.
+        val early = frames.result()
+        assertEquals(Looked(CheckOutcome.NoFace("no face"), light = 120f), early)
+        val notYet = after(state(prevLight = 120f), early.outcome, early.light)
+        assertNull(notYet.lock)
+        assertEquals("sudden darkness", after(notYet.state, CheckOutcome.NoFace("no face"), light = 14f).lock)
+        // Left to look on, it judges the dark frames and locks at once.
+        assertFalse(frame(1_250, 14f))
+        assertTrue(frame(2_250, 14f))
+        val looked = frames.result()
+        assertEquals(Looked(CheckOutcome.NoFace("no face"), light = 14f), looked)
+        assertEquals("sudden darkness", after(state(prevLight = 120f), looked.outcome, looked.light).lock)
     }
 
     @Test

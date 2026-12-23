@@ -36,8 +36,14 @@ internal class CheckFrames(threshold: Float, dimThreshold: Float) {
     /** The brightness of the frame that is being looked at, once it is measured. A face is judged by it. */
     private var frameLight: Float? = null
 
-    /** The brightness of the last frame that was measured. It goes with the [result]. */
-    private var lastLight: Float? = null
+    /**
+     * The brightness of the last frame that was both measured and judged. It goes with the
+     * [result]. The brightness of a frame that was not judged is not kept: one that only made
+     * the camera change its exposure was measured before that change, and one that is still
+     * being read when the check is asked has shown nothing yet. A frame that went wrong before
+     * it was measured was judged, as a failure, and leaves the light as it was.
+     */
+    private var light: Float? = null
 
     /** The face that counts as the owner's, or null if no frame showed one. It ends the check. */
     private var owner: Judged? = null
@@ -68,7 +74,6 @@ internal class CheckFrames(threshold: Float, dimThreshold: Float) {
     @Synchronized
     fun measured(brightness: Float) {
         frameLight = brightness
-        lastLight = brightness
     }
 
     /**
@@ -97,6 +102,9 @@ internal class CheckFrames(threshold: Float, dimThreshold: Float) {
         // A check that has seen enough stays that way.
         if (done) return true
         val timeUp = tMs > lookUntilMs
+        // The frame is judged now, so the check goes by its light. One that went wrong before
+        // it was measured leaves the light as it was.
+        frameLight?.let { light = it }
         when (seen) {
             is Seen.Face -> {
                 val judged = strictness.judge(seen.score, frameLight)
@@ -119,7 +127,7 @@ internal class CheckFrames(threshold: Float, dimThreshold: Float) {
     }
 
     /**
-     * What the frames so far add up to, with the brightness of the last one that was measured.
+     * What the frames so far add up to, with the brightness of the last one that was measured and judged.
      * Asked when the check has seen enough, and also when it ran out of time before that. Both
      * are read in one go, so they cannot come from different moments.
      *
@@ -136,10 +144,10 @@ internal class CheckFrames(threshold: Float, dimThreshold: Float) {
         val failure = lastFailure
         val reason = lastNoFace
         return when {
-            owner != null -> Looked(CheckOutcome.Match(owner.score, owner.veryDim), lastLight)
-            best != null -> Looked(CheckOutcome.Mismatch(best.score, best.veryDim), lastLight)
-            failure != null -> Looked(CheckOutcome.Failed(failure), lastLight)
-            reason != null -> Looked(CheckOutcome.NoFace(reason), lastLight)
+            owner != null -> Looked(CheckOutcome.Match(owner.score, owner.veryDim), light)
+            best != null -> Looked(CheckOutcome.Mismatch(best.score, best.veryDim), light)
+            failure != null -> Looked(CheckOutcome.Failed(failure), light)
+            reason != null -> Looked(CheckOutcome.NoFace(reason), light)
             frames == 0 -> Looked.NO_FRAME
             else -> Looked.NOT_JUDGED
         }

@@ -52,7 +52,7 @@ won't expect.
 - **Sudden darkness:** if the scene was in normal light at one check and is nearly dark
   at the next (at least 2.5× darker, below 25/255), the screen stayed unlocked in between,
   and your face isn't confirmed, it locks immediately (on by default). The log shows the
-  light level at each check for tuning.
+  light level at each check for tuning: that of the last picture the check looked at for a face.
 - **Earphones:** if Bluetooth earphones disconnect while the phone is unlocked, it locks
   (on by default, can be switched off). In the 10 seconds after an unlock it waits for them to
   end, and does not lock if the earphones are connected again by then. Uses the audio device
