@@ -76,6 +76,8 @@ class GuardService : LifecycleService() {
             return
         }
         Notifications.cancel(this, Notifications.ID_REARM)
+        // A warning left over from an earlier run says nothing about this one.
+        Notifications.cancel(this, Notifications.ID_CHECKS)
         prefs = Prefs(this)
         store = FaceStore(this)
         worker = Executors.newSingleThreadExecutor()
@@ -113,7 +115,8 @@ class GuardService : LifecycleService() {
             worker.execute { engine.close() }
             worker.shutdown()
         }
-        Stats.update { it.copy(running = false, paused = false, phase = "") }
+        Stats.update { Stats.stopped(it) }
+        Notifications.cancel(this, Notifications.ID_CHECKS)
         Stats.log("Protection off")
         super.onDestroy()
     }
@@ -215,7 +218,7 @@ class GuardService : LifecycleService() {
 
             // Very dark, by the light sensor: leave the camera off to save battery.
             val lux = AmbientLight.readLux(this)
-            if (GuardPolicy.skipCameraInDark(prefs.skipInDark, lux, session.state)) {
+            if (GuardPolicy.skipCameraInDark(prefs.skipInDark, lux, session)) {
                 Stats.update { it.copy(skipped = it.skipped + 1) }
                 Stats.log("Skipped camera (dark, %.0f lux)".format(lux))
                 session = session.copy(state = GuardPolicy.afterDarkSkip(session.state, now(), n))
@@ -223,7 +226,7 @@ class GuardService : LifecycleService() {
             }
 
             phase("checking")
-            val outcome = withTimeoutOrNull(CHECK_TIMEOUT_MS) { check() } ?: CheckOutcome.Skipped("check took too long")
+            val (outcome, light) = withTimeoutOrNull(CHECK_TIMEOUT_MS) { check() } ?: Looked.TOOK_TOO_LONG
             val settings = GuardPolicy.Settings(
                 intervalMs = n,
                 retryMs = prefs.retrySec * 1000L,
@@ -231,27 +234,18 @@ class GuardService : LifecycleService() {
                 noFaceToLock = prefs.noFaceToLock,
                 lockOnSuddenDark = prefs.lockOnSuddenDark,
             )
-            val step = GuardPolicy.afterCheck(session, outcome, lastLight, settings, now())
-            session = session.copy(state = step.state)
-            Stats.update {
-                val counted = when (step.counter) {
-                    GuardPolicy.Counter.Matches -> it.copy(matches = it.matches + 1)
-                    GuardPolicy.Counter.Misses -> it.copy(misses = it.misses + 1)
-                    GuardPolicy.Counter.NoFace -> it.copy(noFace = it.noFace + 1)
-                    GuardPolicy.Counter.Skipped -> it.copy(skipped = it.skipped + 1)
-                    null -> it
-                }
-                if (step.score != null) counted.copy(lastScore = step.score) else counted
-            }
-            Stats.log(step.log)
+            val checked = GuardPolicy.afterCheck(session, outcome, light, settings, now())
+            val step = checked.step
+            session = checked.session
+            Stats.update { Stats.counted(it, checked) }
+            checked.log.forEach { Stats.log(it) }
+            checked.warn?.let { Notifications.checksFail(this, it) }
+            if (checked.allClear) Notifications.cancel(this, Notifications.ID_CHECKS)
             step.lock?.let { lock(it) }
         }
     }
 
     private val clock = SimpleDateFormat("HH:mm:ss", Locale.US)
-
-    /** Scene brightness (0-255) seen by the last check, or null if no frame was analyzed. */
-    private var lastLight: Float? = null
 
     /** Why checks are paused right now (the app's own camera screen, trusted Wi-Fi or earphones), or null if they aren't. */
     private fun pauseNow(): GuardPolicy.Pause? {
@@ -304,9 +298,9 @@ class GuardService : LifecycleService() {
     }
 
     /** Opens the front camera, looks for up to ~2 s, closes it. */
-    private suspend fun check(): CheckOutcome {
+    private suspend fun check(): Looked {
         val enrolled = store.load()
-        if (enrolled.isEmpty()) return CheckOutcome.Skipped("no face enrolled")
+        if (enrolled.isEmpty()) return Looked.NOTHING_REGISTERED
 
         // The rules for the frames are in CheckFrames. Here they are only fetched and handed over.
         val frames = CheckFrames(prefs.threshold, prefs.dimThreshold)
@@ -321,7 +315,7 @@ class GuardService : LifecycleService() {
                 image.close()
                 return@setAnalyzer
             }
-            val r = try {
+            val seen = try {
                 val frame = FrameSource.toUprightBitmap(image)
                 val b = FrameSource.brightness(frame)
                 frames.measured(b)
@@ -330,42 +324,41 @@ class GuardService : LifecycleService() {
                     frames.exposureChanged(t)
                     return@setAnalyzer
                 }
-                engine.analyze(frame)
+                when (val r = engine.analyze(frame)) {
+                    is FaceResult.Found -> CheckFrames.Seen.Face(FaceMath.bestScore(r.embedding, enrolled))
+                    is FaceResult.NoFace -> CheckFrames.Seen.NoFace(r.reason)
+                }
             } catch (e: Throwable) {
-                FaceResult.NoFace("error: ${e.javaClass.simpleName}: ${e.message}")
-            }
-            val seen = when (r) {
-                is FaceResult.Found -> CheckFrames.Seen.Face(FaceMath.bestScore(r.embedding, enrolled))
-                is FaceResult.NoFace -> CheckFrames.Seen.NoFace(r.reason)
+                // Also an Error such as running out of memory: the guard goes on, and says that the check failed.
+                CheckFrames.Seen.Failed(failureText(e))
             }
             if (frames.saw(t, seen)) seenEnough.complete(Unit)
         }
 
         var undisturbed = true
-        val outcome = try {
+        val looked = try {
             val provider = FrameSource.provider(this)
             // This runs on the main thread, like the app's screens, and nothing suspends between
             // getting the turn and the bind. So a camera screen can't open in between and lose its
             // camera. If one opens later, the check ends at once and lets go of the camera.
-            val turn = handover.beginCheck { seenEnough.complete(Unit) } ?: return CheckOutcome.Interrupted
+            val turn = handover.beginCheck { seenEnough.complete(Unit) } ?: return Looked.INTERRUPTED
             try {
                 FrameSource.bind(provider, this, analysis)
                 withTimeoutOrNull(CheckFrames.GIVE_UP_MS) { seenEnough.await() }
-                frames.outcome()
+                frames.result()
             } finally {
                 if (provider.isBound(analysis)) provider.unbind(analysis)
                 undisturbed = handover.endCheck(turn)
             }
         } catch (e: Exception) {
-            CheckOutcome.Skipped("camera error: ${e.javaClass.simpleName}")
+            Looked.cameraError(e)
         }
         seenEnough.complete(Unit)
         analysis.clearAnalyzer()
-        if (!undisturbed) return CheckOutcome.Interrupted
+        if (!undisturbed) return Looked.INTERRUPTED
         val ms = SystemClock.elapsedRealtime() - start
         Stats.update { it.copy(checks = it.checks + 1, cameraMs = it.cameraMs + ms) }
-        lastLight = frames.light
-        return outcome
+        return looked
     }
 
     companion object {

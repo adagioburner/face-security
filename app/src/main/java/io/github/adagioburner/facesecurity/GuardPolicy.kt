@@ -8,12 +8,55 @@ internal sealed interface CheckOutcome {
     /** No face, or a face that couldn't be judged. */
     data class NoFace(val reason: String) : CheckOutcome
 
-    /** The check could not look at all. */
+    /** The check could not look, and nothing went wrong: no face is registered, or the camera gave no picture. */
     data class Skipped(val reason: String) : CheckOutcome
+
+    /**
+     * Something went wrong: the camera or the face engine failed, or no picture was judged in
+     * time. Whether the check has a picture to go by is in the light that comes with it ([Looked]).
+     */
+    data class Failed(val reason: String) : CheckOutcome
 
     /** One of the app's camera screens had the camera or took it, so the check says nothing. */
     data object Interrupted : CheckOutcome
 }
+
+/**
+ * What a check found, and the brightness (0-255) of the picture it goes by, or null if it has
+ * none. The two are made together, here and in [CheckFrames.result], so that a check that ended
+ * without a picture never comes with a reading.
+ */
+internal data class Looked(val outcome: CheckOutcome, val light: Float?) {
+    companion object {
+        val NOTHING_REGISTERED = Looked(CheckOutcome.Skipped("no face enrolled"), light = null)
+
+        /** One of the app's camera screens had the camera or took it. */
+        val INTERRUPTED = Looked(CheckOutcome.Interrupted, light = null)
+
+        /** The camera gave no frame at all, as when another app holds it. */
+        val NO_FRAME = Looked(CheckOutcome.Skipped("camera busy or unavailable"), light = null)
+
+        /**
+         * The camera gave frames and none was judged. What was measured on the way is no reading
+         * to go by: it is of a frame the camera was still adjusting to, or of one that was not read to the end.
+         */
+        val NOT_JUDGED = Looked(CheckOutcome.Failed("no picture was judged in time"), light = null)
+
+        val TOOK_TOO_LONG = Looked(CheckOutcome.Failed("the check took too long"), light = null)
+
+        /** The camera threw [e] while the check opened, used or closed it. */
+        fun cameraError(e: Throwable) = Looked(CheckOutcome.Failed("camera error: ${failureText(e)}"), light = null)
+    }
+}
+
+/** What went wrong, for the log and the warning: the kind of error and its message, on one line and not too long. */
+internal fun failureText(e: Throwable): String {
+    val kind = e.javaClass.simpleName.ifEmpty { e.javaClass.name }
+    val message = e.message?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+    return (if (message.isEmpty()) kind else "$kind: $message").take(FAILURE_TEXT_MAX)
+}
+
+internal const val FAILURE_TEXT_MAX = 200
 
 /**
  * The guard's rules: what the result of a check means for the counts, the next check and the lock.
@@ -40,6 +83,12 @@ internal object GuardPolicy {
 
     /** How soon a check comes when there is a reason to look early, like a changed setting. */
     const val RESUME_CHECK_MS = 3000L
+
+    /** After this many failed checks, with none in between that judged a face, the app says that it cannot check. */
+    const val FAILED_TO_WARN = 3
+
+    /** How the log and the warning say what the count of failed checks is counted from. */
+    const val SINCE_JUDGED = "since a face was last judged"
 
     /**
      * While a lock is put off, a check comes when the time after the unlock ends, if none is due
@@ -70,8 +119,8 @@ internal object GuardPolicy {
         /** Checks in a row with no face, in usable light. */
         val noFaces: Int = 0,
         /**
-         * Brightness at the previous check. Null if the camera has not looked since the last fresh
-         * start, or since the screen was off for a long time, or if that check had no picture.
+         * Brightness at the last check that had a picture to go by. Null if there has been none
+         * since the last fresh start, or since the screen was off for a long time.
          */
         val prevLight: Float? = null,
         /**
@@ -122,6 +171,12 @@ internal object GuardPolicy {
         val awayWhilePaused: Boolean = false,
         /** A lock for lost earphones that waits for the time after the last unlock to end. The next unlock ends the wait. */
         val earphoneWait: EarphoneWait? = null,
+        /**
+         * Checks that failed since a check last judged a face. A check that saw no face does not
+         * end the count: a face engine that breaks on faces still answers "no face" to an empty
+         * room. It says how the app is doing, not who holds the phone, so no fresh start clears it.
+         */
+        val failedSinceJudged: Int = 0,
     )
 
     /** The session after something happened, and the lines for the activity log. */
@@ -137,7 +192,7 @@ internal object GuardPolicy {
         val timer: EarphoneTimer? = null,
     )
 
-    enum class Counter { Matches, Misses, NoFace, Skipped }
+    enum class Counter { Matches, Misses, NoFace, Skipped, Failed }
 
     /** What to do after a check. */
     data class Step(
@@ -152,6 +207,18 @@ internal object GuardPolicy {
         val lock: String? = null,
     )
 
+    /** The session after a check, and what to do. */
+    data class Checked(
+        val session: Session,
+        val step: Step,
+        /** The lines for the activity log. The first is the step's. */
+        val log: List<String>,
+        /** Checks keep failing: the warning to show, or null. */
+        val warn: String? = null,
+        /** A check judged a face again after a warning: take the warning away. */
+        val allClear: Boolean = false,
+    )
+
     /** A drop from normal light to near darkness between two checks. */
     fun suddenDark(before: Float?, now: Float?): Boolean =
         before != null && now != null && before >= LIGHT_NORMAL && now <= LIGHT_DARK && now * LIGHT_DROP_RATIO <= before
@@ -162,14 +229,18 @@ internal object GuardPolicy {
      *
      * Only when the camera itself saw less than normal light the last time it got a picture. The
      * sensor's word is not taken without that, since a finger covers it. So the camera looks at
-     * the first check after an unlock, after a pause and after a long time with the screen off,
-     * and again after a check that ended without a picture. And after a look in normal light a
-     * drop into darkness (pocket, purse) is looked at and can lock.
+     * the first check after an unlock, after a pause and after a long time with the screen off.
+     * And after a look in normal light a drop into darkness (pocket, purse) is looked at and can lock.
      * And not while a lock is owed, because only a look can settle that.
+     *
+     * Nor while checks have failed and none has judged a face since: a check that is not run
+     * cannot show that checks work again, and would leave a camera that fails in the dark unnoticed.
      */
-    fun skipCameraInDark(enabled: Boolean, lux: Float?, state: State): Boolean =
-        enabled && lux != null && lux < DARK_LUX && state.owedLock == null &&
-            state.prevLight != null && state.prevLight < LIGHT_NORMAL
+    fun skipCameraInDark(enabled: Boolean, lux: Float?, session: Session): Boolean {
+        val state = session.state
+        return enabled && lux != null && lux < DARK_LUX && state.owedLock == null &&
+            state.prevLight != null && state.prevLight < LIGHT_NORMAL && session.failedSinceJudged == 0
+    }
 
     /** A fresh start: nothing counted, nothing seen, and the first check [waitMs] from now. */
     fun start(nowMs: Long, waitMs: Long): State = State(delayMs = waitMs, dueAtMs = nowMs + waitMs)
@@ -271,9 +342,37 @@ internal object GuardPolicy {
     /** How much is left of the time after the session's last unlock. */
     fun graceLeftMs(session: Session, nowMs: Long): Long = session.unlockedAtMs?.let { graceLeftMs(nowMs - it) } ?: 0
 
-    /** [afterCheck] for a session, which knows when the phone was last unlocked. */
-    fun afterCheck(session: Session, outcome: CheckOutcome, light: Float?, settings: Settings, nowMs: Long): Step =
-        afterCheck(session.state, outcome, light, settings, nowMs, graceLeftMs(session, nowMs))
+    /**
+     * [afterCheck] for a session, which knows when the phone was last unlocked and how many
+     * checks have failed since one last judged a face.
+     *
+     * Only a check that judged a face, as the owner's or not, ends that count. One that saw no
+     * face, could not look or was interrupted leaves it as it is. At the third failed check the
+     * app warns, once, and it takes the warning away when a check judges a face again.
+     */
+    fun afterCheck(session: Session, outcome: CheckOutcome, light: Float?, settings: Settings, nowMs: Long): Checked {
+        val step = afterCheck(session.state, outcome, light, settings, nowMs, graceLeftMs(session, nowMs))
+        val failed = outcome as? CheckOutcome.Failed
+        val before = session.failedSinceJudged
+        val count = when (outcome) {
+            is CheckOutcome.Failed -> before + 1
+            is CheckOutcome.Match, is CheckOutcome.Mismatch -> 0
+            is CheckOutcome.NoFace, is CheckOutcome.Skipped, is CheckOutcome.Interrupted -> before
+        }
+        val warn = failed != null && count == FAILED_TO_WARN
+        val allClear = count == 0 && before >= FAILED_TO_WARN
+        return Checked(
+            session = session.copy(state = step.state, failedSinceJudged = count),
+            step = step,
+            log = listOfNotNull(
+                step.log,
+                if (warn) "Warned: $count checks have failed $SINCE_JUDGED" else null,
+                if (allClear) "Checks work again, after $before that failed" else null,
+            ),
+            warn = if (failed != null && warn) "$count checks have failed $SINCE_JUDGED (${failed.reason}). Open the app to see the log." else null,
+            allClear = allClear,
+        )
+    }
 
     /**
      * Bluetooth earphones disconnected while the phone is in use and the earphone lock applies.
@@ -379,8 +478,9 @@ internal object GuardPolicy {
         val usual = usualStep(state, outcome, light, settings)
         // A lock that was put off is still owed unless this check saw the owner. A check that
         // could not look settles nothing either way, and neither does one that ended without a
-        // picture, which is a failure and not an empty room.
-        val looked = outcome is CheckOutcome.Mismatch || (outcome is CheckOutcome.NoFace && light != null)
+        // picture. A check that failed after the camera got a picture did not see the owner.
+        val looked = outcome is CheckOutcome.Mismatch ||
+            ((outcome is CheckOutcome.NoFace || outcome is CheckOutcome.Failed) && light != null)
         val owed = usual.lock ?: state.owedLock.takeIf { looked }
         // With a lock owed, the next check does not wait past the end of the time after the unlock.
         // It is never later than the check the usual rules would run, so putting a lock off does
@@ -408,7 +508,14 @@ internal object GuardPolicy {
         return step.copy(state = step.state.copy(dueAtMs = nowMs + step.state.delayMs))
     }
 
-    /** The rules without the time after an unlock: what [outcome] means for the counts, the wait and the lock. */
+    /**
+     * The rules without the time after an unlock: what [outcome] means for the counts, the wait and the lock.
+     *
+     * A check that failed counts, if it has a picture to go by ([light] is not null), as a check
+     * that saw no face in that light, and otherwise as a check that could not look. The app
+     * could not confirm the owner, and a failure must not be a way around a lock. The log, the
+     * statistic and the warning after several are what tell a failed check from those two.
+     */
     private fun usualStep(state: State, outcome: CheckOutcome, light: Float?, settings: Settings): Step {
         val n = settings.intervalMs
         if (outcome is CheckOutcome.Interrupted) {
@@ -416,20 +523,26 @@ internal object GuardPolicy {
             // waits a full interval, as after any visit to the app's camera screens.
             return Step(state.copy(delayMs = n), "Check interrupted: the app is using the camera")
         }
-        var s = state
-        if (outcome !is CheckOutcome.Skipped) {
-            val before = state.prevLight
-            s = s.copy(prevLight = light)
-            // Sudden darkness: normal light at the previous check, near-dark now, the phone stayed
-            // unlocked in between, and the face wasn't confirmed. Lock right away.
-            if (settings.lockOnSuddenDark && outcome !is CheckOutcome.Match && suddenDark(before, light)) {
-                return Step(
-                    state = s.copy(misses = 0, delayMs = n),
-                    log = "Sudden darkness (light %.0f → %.0f), face not confirmed".format(before, light),
-                    counter = if (outcome is CheckOutcome.NoFace) Counter.NoFace else null,
-                    lock = "sudden darkness",
-                )
-            }
+        if (outcome is CheckOutcome.Skipped) return Step(state.copy(delayMs = n), "Skipped (${outcome.reason})", Counter.Skipped)
+        val failed = outcome as? CheckOutcome.Failed
+        if (failed != null && light == null) return Step(state.copy(delayMs = n), "Check failed (${failed.reason})", Counter.Failed)
+
+        val before = state.prevLight
+        val s = state.copy(prevLight = light)
+        // Sudden darkness: normal light at the previous check, near-dark now, the phone stayed
+        // unlocked in between, and the face wasn't confirmed. Lock right away.
+        if (settings.lockOnSuddenDark && outcome !is CheckOutcome.Match && suddenDark(before, light)) {
+            return Step(
+                state = s.copy(misses = 0, delayMs = n),
+                log = "Sudden darkness (light %.0f → %.0f), face not confirmed".format(before, light) +
+                    (failed?.let { ": check failed (${it.reason})" } ?: ""),
+                counter = when (outcome) {
+                    is CheckOutcome.NoFace -> Counter.NoFace
+                    is CheckOutcome.Failed -> Counter.Failed
+                    else -> null
+                },
+                lock = "sudden darkness",
+            )
         }
         val shownLight = light ?: -1f
         val dim = if (light != null && light < DIM_CUTOFF) ", dim" else ""
@@ -452,30 +565,28 @@ internal object GuardPolicy {
                     lock = if (lock) "unrecognized face" else null,
                 )
             }
-            is CheckOutcome.NoFace -> {
+            is CheckOutcome.NoFace, is CheckOutcome.Failed -> {
+                val reason = failed?.reason ?: (outcome as CheckOutcome.NoFace).reason
+                val what = (if (failed != null) "Check failed" else "No face") + " (%s, light %.0f)".format(reason, shownLight)
+                val counter = if (failed != null) Counter.Failed else Counter.NoFace
                 // Low light is the one innocent reason for not seeing a face, so it doesn't count
                 // (and doesn't reset the count either).
-                val lowLight = outcome.reason == TOO_DARK || shownLight < LIGHT_LOW
+                val lowLight = (outcome is CheckOutcome.NoFace && outcome.reason == TOO_DARK) || shownLight < LIGHT_LOW
                 val k = settings.noFaceToLock
                 if (lowLight || k == 0) {
-                    Step(
-                        state = s.copy(delayMs = n),
-                        log = "No face (%s, light %.0f)%s".format(outcome.reason, shownLight, if (lowLight && k > 0) ", low light, not counted" else ""),
-                        counter = Counter.NoFace,
-                    )
+                    Step(s.copy(delayMs = n), what + if (lowLight && k > 0) ", low light, not counted" else "", counter)
                 } else {
                     val noFaces = s.noFaces + 1
                     val lock = noFaces >= k
                     Step(
                         state = s.copy(noFaces = if (lock) 0 else noFaces, delayMs = n),
-                        log = "No face (%s, light %.0f), %d/%d".format(outcome.reason, shownLight, noFaces, k),
-                        counter = Counter.NoFace,
+                        log = what + (if (failed != null) ", counted as no face %d/%d" else ", %d/%d").format(noFaces, k),
+                        counter = counter,
                         lock = if (lock) "no face seen $k times" else null,
                     )
                 }
             }
-            is CheckOutcome.Skipped -> Step(s.copy(delayMs = n), "Skipped (${outcome.reason})", Counter.Skipped)
-            is CheckOutcome.Interrupted -> error("handled above")
+            is CheckOutcome.Skipped, is CheckOutcome.Interrupted -> error("handled above")
         }
     }
 }

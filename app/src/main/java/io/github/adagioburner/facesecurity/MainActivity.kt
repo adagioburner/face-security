@@ -316,14 +316,7 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onAddAngle: () -> Unit, o
             Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("Protection", style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        when {
-                            stats.running && stats.phase.isNotEmpty() -> "On: ${stats.phase}"
-                            stats.running -> "On"
-                            armed -> "Starting…"
-                            else -> "Off"
-                        }
-                    )
+                    Text(Stats.protectionLine(stats, armed))
                 }
                 Switch(checked = armed, onCheckedChange = {
                     armed = it
@@ -449,7 +442,7 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onAddAngle: () -> Unit, o
         Text("Activity", style = MaterialTheme.typography.titleMedium)
         Text(
             "Checks: ${stats.checks}   You: ${stats.matches}   Not you: ${stats.misses}   No face: ${stats.noFace}\n" +
-                "Skipped: ${stats.skipped}   Locks: ${stats.locks}\n" +
+                "Skipped: ${stats.skipped}   Failed: ${stats.failed}   Locks: ${stats.locks}\n" +
                 "Camera on: %.1f s total, %.2f s per check".format(
                     stats.cameraMs / 1000.0, if (stats.checks > 0) stats.cameraMs / 1000.0 / stats.checks else 0.0,
                 ) + (stats.lastScore?.let { "\nLast score: %.2f".format(it) } ?: ""),

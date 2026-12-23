@@ -36,6 +36,13 @@ won't expect.
   too dark). In dim light the camera raises exposure and waits a moment for it to settle, and every
   face's contrast is stretched to the full range before matching, so dim faces look closer
   to well-lit ones.
+- **A check that fails** is not reported as "no face". If the camera or the face engine reports
+  an error, or the camera gives pictures and none can be judged in time, the log says "Check
+  failed" with the reason. For the locks it counts as a check that saw no face, if it has a
+  picture to go by, and otherwise as a check that could not look. After three failed checks
+  with none in between that judged a face, the app shows a notification and the Protection
+  line says so, until a check judges a face again. Until then the camera is not left off in
+  the dark either.
 - **Trusted Wi-Fi (optional):** checks pause on Wi-Fi networks you mark as trusted. Android
   only reveals the Wi-Fi name to apps with precise location permission, so the app asks for
   it when you tap "Trust". Without it, everything else works; there's just no pause.

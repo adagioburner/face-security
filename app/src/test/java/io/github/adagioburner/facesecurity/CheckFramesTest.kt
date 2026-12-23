@@ -10,6 +10,9 @@ class CheckFramesTest {
 
     private val frames = CheckFrames(threshold = 0.45f, dimThreshold = 0.30f)
 
+    private fun CheckFrames.outcome() = result().outcome
+    private val CheckFrames.light get() = result().light
+
     /** A frame at [t] with a face in it. Returns whether the check has seen enough. */
     private fun face(t: Long, score: Float, light: Float = 120f, of: CheckFrames = frames): Boolean {
         assertTrue("the frame at $t is looked at", of.begin(t))
@@ -22,6 +25,13 @@ class CheckFramesTest {
         assertTrue("the frame at $t is looked at", frames.begin(t))
         frames.measured(light)
         return frames.saw(t, CheckFrames.Seen.NoFace(reason))
+    }
+
+    /** A frame at [t] that went wrong after its light was measured. Returns whether the check has seen enough. */
+    private fun failed(t: Long, reason: String = "IllegalStateException: boom", light: Float = 120f): Boolean {
+        assertTrue("the frame at $t is looked at", frames.begin(t))
+        frames.measured(light)
+        return frames.saw(t, CheckFrames.Seen.Failed(reason))
     }
 
     /** A frame at [t] that made the camera change its exposure, as a dim one does. */
@@ -37,6 +47,7 @@ class CheckFramesTest {
     fun `with no frame at all, the camera was busy or unavailable`() {
         assertEquals(CheckOutcome.Skipped("camera busy or unavailable"), frames.outcome())
         assertNull(frames.light)
+        assertEquals(Looked.NO_FRAME, frames.result())
     }
 
     @Test
@@ -186,10 +197,23 @@ class CheckFramesTest {
     // Dim light
 
     @Test
-    fun `a frame that only made the camera raise its exposure counts as looked at, and says nothing else`() {
+    fun `a check that got frames and judged none of them has failed, and has no reading to go by`() {
+        // Its only frame made the camera raise its exposure, and no other came. The 20 it measured
+        // is the light of a frame the camera was still adjusting to.
         exposureRaised(400, light = 20f)
-        assertEquals(CheckOutcome.Skipped("timeout"), frames.outcome())
-        assertEquals(20f, frames.light)
+        assertEquals(Looked(CheckOutcome.Failed("no picture was judged in time"), light = null), frames.result())
+        // However many such frames there were.
+        exposureRaised(1_200, light = 130f)
+        exposureRaised(2_000, light = 20f)
+        assertEquals(Looked.NOT_JUDGED, frames.result())
+    }
+
+    @Test
+    fun `a check that gave up while its only frame was still being read has failed, with no reading`() {
+        assertTrue(frames.begin(400))
+        assertEquals(Looked.NOT_JUDGED, frames.result())
+        frames.measured(120f)
+        assertEquals(Looked.NOT_JUDGED, frames.result())
     }
 
     @Test
@@ -294,9 +318,131 @@ class CheckFramesTest {
         assertFalse(noFace(400, light = 120f))
         // It failed before its brightness was known.
         assertTrue(frames.begin(500))
-        assertFalse(frames.saw(500, CheckFrames.Seen.NoFace("error: IllegalStateException: null")))
-        assertEquals(120f, frames.light)
-        assertEquals(CheckOutcome.NoFace("error: IllegalStateException: null"), frames.outcome())
+        assertFalse(frames.saw(500, CheckFrames.Seen.Failed("IllegalStateException")))
+        assertEquals(Looked(CheckOutcome.Failed("IllegalStateException"), light = 120f), frames.result())
+    }
+
+    @Test
+    fun `a check whose only frame went wrong before it was measured has failed, with no reading`() {
+        assertTrue(frames.begin(400))
+        assertFalse(frames.saw(400, CheckFrames.Seen.Failed("IllegalStateException: Image is already closed")))
+        assertEquals(Looked(CheckOutcome.Failed("IllegalStateException: Image is already closed"), light = null), frames.result())
+    }
+
+    @Test
+    fun `a check whose frames all went wrong after they were measured comes with the light of the last one`() {
+        // The plain case of a face engine that is broken: every frame is read, measured and then fails.
+        assertFalse(failed(400, light = 90f))
+        assertEquals(Looked(CheckOutcome.Failed("IllegalStateException: boom"), light = 90f), frames.result())
+        assertFalse(failed(500, light = 70f))
+        assertEquals(Looked(CheckOutcome.Failed("IllegalStateException: boom"), light = 70f), frames.result())
+    }
+
+    @Test
+    fun `a frame that went wrong is not forgotten when the exposure changes, and the check looks on for the time that adds`() {
+        assertFalse(failed(400, light = 60f))
+        exposureRaised(1_500, light = 20f)
+        assertEquals(CheckOutcome.Failed("IllegalStateException: boom"), frames.outcome())
+        // The camera settles until 2200, and the check then looks until 3200.
+        assertFalse(failed(2_300, light = 50f))
+        assertFalse(failed(3_200, light = 50f))
+        assertTrue(failed(3_201, light = 50f))
+        assertEquals(Looked(CheckOutcome.Failed("IllegalStateException: boom"), light = 50f), frames.result())
+    }
+
+    @Test
+    fun `a frame that went wrong after two faces were scored does not end the check`() {
+        assertFalse(face(400, score = 0.20f))
+        assertFalse(face(500, score = 0.20f))
+        assertFalse(failed(600))
+        assertTrue("the third face does", face(700, score = 0.20f))
+    }
+
+    @Test
+    fun `as before, the light is that of the last frame measured, also when that frame only changed the exposure`() {
+        // Not right, and finding 7: a check that judged a frame at 120 goes by the 20 of a later
+        // frame that was not judged. The same holds for a frame that went wrong before it was measured.
+        assertFalse(noFace(400, light = 120f))
+        exposureRaised(500, light = 20f)
+        assertEquals(Looked(CheckOutcome.NoFace("no face"), light = 20f), frames.result())
+        assertTrue(frames.begin(1_300))
+        assertFalse(frames.saw(1_300, CheckFrames.Seen.Failed("IllegalStateException: Image is already closed")))
+        assertEquals(Looked(CheckOutcome.Failed("IllegalStateException: Image is already closed"), light = 20f), frames.result())
+    }
+
+    @Test
+    fun `what the frames add up to comes with the light of the last frame measured`() {
+        assertFalse(noFace(400, light = 90f))
+        assertEquals(Looked(CheckOutcome.NoFace("no face"), light = 90f), frames.result())
+        assertFalse(failed(500, light = 70f))
+        assertEquals(Looked(CheckOutcome.Failed("IllegalStateException: boom"), light = 70f), frames.result())
+        assertTrue(face(600, score = 0.60f, light = 80f))
+        assertEquals(Looked(CheckOutcome.Match(0.60f), light = 80f), frames.result())
+    }
+
+    // Frames that went wrong
+
+    @Test
+    fun `a check whose frames all went wrong has failed, and gives the last reason`() {
+        assertFalse(failed(400, "IllegalStateException: first"))
+        assertFalse(failed(1_800, "IllegalStateException: second"))
+        assertTrue(failed(1_801, "IllegalStateException: last"))
+        assertEquals(CheckOutcome.Failed("IllegalStateException: last"), frames.outcome())
+    }
+
+    @Test
+    fun `one frame that went wrong makes the check a failed one, whatever the frames with no face showed`() {
+        // A face engine that breaks on faces still says "no face" for the frames without one.
+        assertFalse(noFace(400, "face turned away"))
+        assertFalse(failed(500))
+        assertFalse(noFace(600, "no face"))
+        assertTrue(noFace(1_801, "no face"))
+        assertEquals(CheckOutcome.Failed("IllegalStateException: boom"), frames.outcome())
+    }
+
+    @Test
+    fun `a face that was scored decides, also when other frames went wrong`() {
+        assertFalse(failed(400))
+        assertFalse(face(500, score = 0.20f))
+        assertFalse(failed(600))
+        assertEquals(CheckOutcome.Mismatch(0.20f), frames.outcome())
+        assertTrue(face(700, score = 0.60f))
+        assertEquals(CheckOutcome.Match(0.60f), frames.outcome())
+    }
+
+    @Test
+    fun `frames that went wrong do not use up the three frames a face gets`() {
+        assertFalse(face(400, score = 0.20f))
+        assertFalse(failed(500))
+        assertFalse(failed(600))
+        assertFalse(face(700, score = 0.25f))
+        assertTrue(face(800, score = 0.15f))
+        assertEquals(CheckOutcome.Mismatch(0.25f), frames.outcome())
+    }
+
+    @Test
+    fun `a frame that went wrong after the time for looking ends a check that saw a face`() {
+        assertFalse(face(400, score = 0.20f))
+        assertTrue(failed(1_801))
+        assertEquals(CheckOutcome.Mismatch(0.20f), frames.outcome())
+    }
+
+    @Test
+    fun `however many frames go wrong, the check goes on looking until its time is up`() {
+        for (t in 400L..1_800L step 100) assertFalse("at $t", failed(t))
+        assertTrue(failed(1_801))
+    }
+
+    @Test
+    fun `asked early, a check with a frame that went wrong has failed`() {
+        assertFalse(failed(400))
+        assertEquals(CheckOutcome.Failed("IllegalStateException: boom"), frames.outcome())
+    }
+
+    @Test
+    fun `a check with no frame at all has not failed`() {
+        // The camera gave nothing, as when another app holds it. That is no fault of this app.
+        assertEquals(CheckOutcome.Skipped("camera busy or unavailable"), frames.outcome())
     }
 
     // What the service did before the rules were moved here, kept as it was

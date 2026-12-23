@@ -81,6 +81,9 @@ class GuardJourneyTest {
         val tracker = UnlockTracker(appLockShowsMs = 20_000)
         var session = GuardPolicy.begin(nowMs = 0, intervalMs = interval)
         val log = mutableListOf<String>()
+
+        /** The warnings that are showing because checks keep failing. */
+        val warnings = mutableListOf<String>()
         private var heardUpTo = -1L
 
         /**
@@ -110,11 +113,13 @@ class GuardJourneyTest {
         /** A check at [at] that sees [outcome]. Returns why the phone is locked now, or null. */
         fun check(at: Long, outcome: CheckOutcome, light: Float? = 120f): String? {
             assertTrue("the check at $at is due", session.state.dueAtMs <= at)
-            val step = GuardPolicy.afterCheck(session, outcome, light, settings, at)
-            session = session.copy(state = step.state)
-            log += step.log
-            if (step.lock != null) tracker.lockedByApp(at)
-            return step.lock
+            val checked = GuardPolicy.afterCheck(session, outcome, light, settings, at)
+            session = checked.session
+            log += checked.log
+            checked.warn?.let { warnings += it }
+            if (checked.allClear) warnings.clear()
+            if (checked.step.lock != null) tracker.lockedByApp(at)
+            return checked.step.lock
         }
 
         // Earphones: begin
@@ -396,5 +401,41 @@ class GuardJourneyTest {
         assertEquals(1, guard.session.state.misses)
         assertNull("the light of a quarter of an hour ago means nothing", guard.session.state.prevLight)
         assertEquals("unrecognized face", guard.check(900_500, stranger))
+    }
+
+    @Test
+    fun `a face engine that keeps failing is noticed although every unlock starts afresh`() {
+        val phone = Phone()
+        val guard = Guard(phone)
+        val failed = CheckOutcome.Failed("IllegalStateException: boom")
+        var at = 0L
+        // Three short sessions. Each has one check, a full interval after its start, and the check fails.
+        for (n in 1..3) {
+            at = guard.session.state.dueAtMs
+            assertNull(guard.check(at, failed))
+            assertEquals(n, guard.session.failedSinceJudged)
+            assertEquals("a warning shows from the third failed check on", if (n == 3) 1 else 0, guard.warnings.size)
+
+            // Locked with the power button, and unlocked with the PIN a minute later: a fresh start.
+            phone.screenOff(at + 3_000)
+            phone.lockScreenUp(at + 3_050, asksForPin = true)
+            phone.screenOn(at + 60_000)
+            phone.lockScreenGone(at + 64_000)
+            val (verdict, back) = guard.waitUntilInUse(at + 3_000)
+            assertEquals(Return.Unlocked, verdict.back)
+            assertEquals(GuardPolicy.start(back, interval), guard.session.state)
+            assertEquals("the unlock leaves the count of failed checks as it is", n, guard.session.failedSinceJudged)
+        }
+        assertEquals(
+            "3 checks have failed since a face was last judged (IllegalStateException: boom). Open the app to see the log.",
+            guard.warnings.single(),
+        )
+
+        // A check that sees nobody leaves the warning up. One that judges a face takes it away.
+        assertNull(guard.check(guard.session.state.dueAtMs, CheckOutcome.NoFace("no face")))
+        assertEquals(1, guard.warnings.size)
+        assertNull(guard.check(guard.session.state.dueAtMs, owner))
+        assertTrue(guard.warnings.isEmpty())
+        assertEquals(0, guard.session.failedSinceJudged)
     }
 }

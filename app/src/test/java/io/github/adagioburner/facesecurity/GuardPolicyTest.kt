@@ -38,11 +38,12 @@ class GuardPolicyTest {
     ) = GuardPolicy.afterCheck(state, outcome, light, s, now, graceLeft)
 
     private fun skipInDark(lux: Float?, prevLight: Float?, enabled: Boolean = true, owedLock: String? = null) =
-        GuardPolicy.skipCameraInDark(enabled, lux, state(prevLight = prevLight, owedLock = owedLock))
+        GuardPolicy.skipCameraInDark(enabled, lux, began.copy(state = state(prevLight = prevLight, owedLock = owedLock)))
 
     private val match = CheckOutcome.Match(0.71f)
     private val stranger = CheckOutcome.Mismatch(0.12f)
     private val nobody = CheckOutcome.NoFace("no face")
+    private val broken = CheckOutcome.Failed("IllegalStateException: boom")
 
     // Recognised
 
@@ -175,17 +176,10 @@ class GuardPolicyTest {
 
     @Test
     fun `a percent sign in the reason is logged as it is`() {
-        // The reason can carry the text of an error. Used as a format pattern, "100%" would throw
-        // and stop the guard.
-        val failed = CheckOutcome.NoFace("error: IllegalStateException: buffer 100% full")
-        assertEquals(
-            "No face (error: IllegalStateException: buffer 100%% full, light %.0f), 1/3".format(120f),
-            after(fresh, failed).log,
-        )
-        assertEquals(
-            "No face (error: IllegalStateException: buffer 100%% full, light %.0f), low light, not counted".format(30f),
-            after(fresh, failed, light = 30f).log,
-        )
+        // A reason is text. Used as a format pattern, "100%" would throw and stop the guard.
+        val odd = CheckOutcome.NoFace("face 100% hidden")
+        assertEquals("No face (face 100%% hidden, light %.0f), 1/3".format(120f), after(fresh, odd).log)
+        assertEquals("No face (face 100%% hidden, light %.0f), low light, not counted".format(30f), after(fresh, odd, light = 30f).log)
         assertEquals("Skipped (camera 100% busy)", after(fresh, CheckOutcome.Skipped("camera 100% busy")).log)
     }
 
@@ -268,7 +262,7 @@ class GuardPolicyTest {
     @Test
     fun `a skipped check in between does not hide a sudden drop`() {
         var state = after(fresh, match, light = 150f).state
-        state = after(state, CheckOutcome.Skipped("timeout"), light = null).state
+        state = after(state, CheckOutcome.Skipped("camera busy or unavailable"), light = null).state
         assertEquals("sudden darkness", after(state, nobody, light = 8f).lock)
     }
 
@@ -295,7 +289,7 @@ class GuardPolicyTest {
     fun `after an unlock, a pause or a long time off the camera looks once, whatever it saw before`() {
         // Before each of them the camera had seen a dim room, so the sensor was believed.
         val dim = began.copy(state = used.copy(prevLight = 20f))
-        assertTrue(GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, state = dim.state))
+        assertTrue(GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, session = began.copy(state = dim.state)))
         val paused = GuardPolicy.pauseIs(dim, wifi, nowMs = 50_000, intervalMs = interval).session
         val afterThat = mapOf(
             "an unlock" to back(dim, UnlockTracker.Return.Unlocked, now = 50_000).session,
@@ -303,32 +297,51 @@ class GuardPolicyTest {
             "a pause" to GuardPolicy.pauseIs(paused, null, nowMs = 60_000, intervalMs = interval).session,
         )
         for ((what, session) in afterThat) {
-            assertFalse(what, GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, state = session.state))
+            assertFalse(what, GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, session = began.copy(state = session.state)))
             // Once the camera has seen the dark for itself, the sensor is enough again.
             val looked = after(session.state, CheckOutcome.NoFace(GuardPolicy.TOO_DARK), light = 6f, now = 70_000).state
-            assertTrue(what, GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, state = looked))
+            assertTrue(what, GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, session = began.copy(state = looked)))
         }
         val shortBreak = back(dim, UnlockTracker.Return.ShortBreak, now = 50_000).session
-        assertTrue("a short time off changes nothing", GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, state = shortBreak.state))
+        assertTrue("a short time off changes nothing", GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, session = began.copy(state = shortBreak.state)))
     }
 
     @Test
-    fun `after a check that ended without a picture the camera looks again`() {
-        // It has seen nothing, dark or bright. Before it, the camera had seen the dark.
+    fun `after a check that failed the camera looks again, until a check has judged a face`() {
+        // Before it, the camera had seen the dark, so the sensor was believed.
+        val sawDark = began.copy(state = state(prevLight = 6f))
+        assertTrue(GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, session = sawDark))
+        for (light in listOf(null, 6f)) {
+            val failed = check(sawDark, broken, light).session
+            assertFalse("after a failed check with light $light", GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, session = failed))
+            // A dark room, or a camera that is busy, does not show that checks work again.
+            val dark = check(failed, CheckOutcome.NoFace(GuardPolicy.TOO_DARK), light = 6f).session
+            assertFalse(GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, session = dark))
+            val busy = check(dark, CheckOutcome.Skipped("camera busy or unavailable"), light = null).session
+            assertFalse(GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, session = busy))
+            // A face that was judged does, and it was judged in dim light.
+            val judged = check(busy, match, light = 20f).session
+            assertTrue(GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, session = judged))
+        }
+    }
+
+    @Test
+    fun `a check that saw no face and comes without a light makes the camera look again`() {
+        // The service no longer hands this over: a frame with no face is measured first. The rule
+        // is kept, so that an outcome without a light never passes for a look at the dark.
         val sawDark = state(prevLight = 6f)
-        assertTrue(GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, state = sawDark))
-        val failed = after(sawDark, CheckOutcome.NoFace("error: IllegalStateException: Image is already closed"), light = null).state
-        assertNull(failed.prevLight)
-        assertFalse(GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, state = failed))
+        val noLight = after(sawDark, nobody, light = null).state
+        assertNull(noLight.prevLight)
+        assertFalse(GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, session = began.copy(state = noLight)))
     }
 
     @Test
     fun `a check that could not look leaves the camera's last reading as it was`() {
         val busy = CheckOutcome.Skipped("camera busy or unavailable")
         val noReading = after(fresh, busy, light = null).state
-        assertFalse("still none, so the camera looks", GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, state = noReading))
+        assertFalse("still none, so the camera looks", GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, session = began.copy(state = noReading)))
         val sawDark = after(state(prevLight = 6f), busy, light = null).state
-        assertTrue("the dark it saw before still stands", GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, state = sawDark))
+        assertTrue("the dark it saw before still stands", GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, session = began.copy(state = sawDark)))
     }
 
     // When the next check is due
@@ -338,7 +351,9 @@ class GuardPolicyTest {
         assertEquals(1_000_000 + 45_000L, after(fresh, match, now = 1_000_000).state.dueAtMs)
         assertEquals(1_000_000 + retry, after(fresh, stranger, now = 1_000_000).state.dueAtMs)
         assertEquals(1_000_000 + interval, after(fresh, nobody, now = 1_000_000).state.dueAtMs)
-        assertEquals(1_000_000 + interval, after(fresh, CheckOutcome.Skipped("timeout"), now = 1_000_000).state.dueAtMs)
+        assertEquals(1_000_000 + interval, after(fresh, CheckOutcome.Skipped("camera busy or unavailable"), now = 1_000_000).state.dueAtMs)
+        assertEquals(1_000_000 + interval, after(fresh, broken, light = null, now = 1_000_000).state.dueAtMs)
+        assertEquals(1_000_000 + interval, after(fresh, broken, now = 1_000_000).state.dueAtMs)
         assertEquals(1_000_000 + interval, after(fresh, CheckOutcome.Interrupted, now = 1_000_000).state.dueAtMs)
     }
 
@@ -461,7 +476,7 @@ class GuardPolicyTest {
     fun `switching the screen off and on does not hide a sudden drop into darkness`() {
         var state = after(fresh, match, light = 150f).state
         state = GuardPolicy.backInUse(state, UnlockTracker.Return.ShortBreak, nowMs = 20_000, intervalMs = interval)
-        assertFalse(GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, state = state))
+        assertFalse(GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, session = began.copy(state = state)))
         assertEquals("sudden darkness", after(state, nobody, light = 8f, now = 23_000).lock)
     }
 
@@ -590,17 +605,20 @@ class GuardPolicyTest {
     }
 
     /** States, results and light levels that between them reach every rule. */
-    private fun everyCase(): List<Triple<State, CheckOutcome, Float?>> {
-        val states = listOf(0, 1, 2).flatMap { misses ->
+    private fun everyState(): List<State> =
+        listOf(0, 1, 2).flatMap { misses ->
             listOf(0, 2, 3).flatMap { noFaces ->
                 listOf(null, 20f, 150f).flatMap { prevLight ->
                     listOf(null, "unrecognized face").map { owed -> state(misses, noFaces, prevLight, owedLock = owed) }
                 }
             }
         }
+
+    private fun everyCase(): List<Triple<State, CheckOutcome, Float?>> {
+        val states = everyState()
         val outcomes = listOf(
             match, stranger, nobody, CheckOutcome.NoFace(GuardPolicy.TOO_DARK),
-            CheckOutcome.Skipped("timeout"), CheckOutcome.Interrupted,
+            CheckOutcome.Skipped("camera busy or unavailable"), CheckOutcome.Interrupted, broken,
         )
         val lights = listOf(null, 8f, 30f, 120f)
         return states.flatMap { state -> outcomes.flatMap { outcome -> lights.map { light -> Triple(state, outcome, light) } } }
@@ -675,14 +693,23 @@ class GuardPolicyTest {
 
     @Test
     fun `a check that ended without a picture does not pay a lock that was put off`() {
-        // An error while the frame was read comes out as "no face" with no light level.
-        val failed = CheckOutcome.NoFace("error: IllegalStateException: Image is already closed")
+        // An error while the frame was read, before its light was measured.
+        val failed = CheckOutcome.Failed("IllegalStateException: Image is already closed")
         val owing = state(owedLock = "unrecognized face")
         val step = after(owing, failed, light = null, now = 10_000)
         assertNull(step.lock)
         assertEquals("unrecognized face", step.state.owedLock)
         assertEquals("tried again after the retry time", 10_000 + retry, step.state.dueAtMs)
         assertEquals("unrecognized face", after(step.state, nobody, light = 30f, now = 15_000).lock)
+    }
+
+    @Test
+    fun `a check that saw no face and comes without a light does not pay a lock that was put off either`() {
+        val owing = state(owedLock = "unrecognized face")
+        val step = after(owing, nobody, light = null, now = 10_000)
+        assertNull(step.lock)
+        assertEquals("unrecognized face", step.state.owedLock)
+        assertEquals("tried again after the retry time", 10_000 + retry, step.state.dueAtMs)
     }
 
     // The session: what the loop remembers besides the state of the checks
@@ -739,14 +766,14 @@ class GuardPolicyTest {
     fun `a check of the session is judged by the time since its own unlock`() {
         val oneMissLocks = settings.copy(missesToLock = 1)
         val unlocked = back(began, UnlockTracker.Return.Unlocked, now = 50_000).session
-        val inside = GuardPolicy.afterCheck(unlocked, stranger, 120f, oneMissLocks, nowMs = 56_000)
+        val inside = GuardPolicy.afterCheck(unlocked, stranger, 120f, oneMissLocks, nowMs = 56_000).step
         assertNull(inside.lock)
         assertEquals("unrecognized face", inside.state.owedLock)
         assertEquals("when the ten seconds end, which is before the re-check", 60_000L, inside.state.dueAtMs)
 
-        val outside = GuardPolicy.afterCheck(unlocked, stranger, 120f, oneMissLocks, nowMs = 60_000)
+        val outside = GuardPolicy.afterCheck(unlocked, stranger, 120f, oneMissLocks, nowMs = 60_000).step
         assertEquals("unrecognized face", outside.lock)
-        assertEquals("with no unlock on record a lock is never put off", "unrecognized face", GuardPolicy.afterCheck(began, stranger, 120f, oneMissLocks, nowMs = 3_000).lock)
+        assertEquals("with no unlock on record a lock is never put off", "unrecognized face", GuardPolicy.afterCheck(began, stranger, 120f, oneMissLocks, nowMs = 3_000).step.lock)
     }
 
     @Test
@@ -1030,5 +1057,367 @@ class GuardPolicyTest {
     @Test
     fun `asked with nothing waiting, the earphone wait does nothing`() {
         assertEquals(GuardPolicy.EarphoneStep(unlockedAt50), waitOver(unlockedAt50))
+    }
+
+    // A check that failed
+
+    @Test
+    fun `a failed check with a picture counts as one that saw no face in that light`() {
+        var seen = 0
+        for (state in everyState()) {
+            for (light in listOf(8f, 30f, 120f)) {
+                for (graceLeft in listOf(0L, 8_000L)) {
+                    for (k in listOf(0, 3)) {
+                        val s = settings.copy(noFaceToLock = k)
+                        val failed = after(state, broken, light, s, now = 2_000, graceLeft = graceLeft)
+                        val noFace = after(state, CheckOutcome.NoFace(broken.reason), light, s, now = 2_000, graceLeft = graceLeft)
+                        val where = "$state light $light, $graceLeft ms left, no-face lock $k"
+                        assertEquals(where, noFace.state, failed.state)
+                        assertEquals(where, noFace.lock, failed.lock)
+                        assertEquals(where, Counter.Failed, failed.counter)
+                        assertTrue(where + ": " + failed.log, "failed (IllegalStateException: boom" in failed.log)
+                        assertFalse(where + ": " + failed.log, failed.log.startsWith("No face"))
+                        seen++
+                    }
+                }
+            }
+        }
+        assertEquals(54 * 3 * 2 * 2, seen)
+    }
+
+    @Test
+    fun `a failed check without a picture counts as one that could not look`() {
+        var seen = 0
+        for (state in everyState()) {
+            for (graceLeft in listOf(0L, 8_000L)) {
+                val failed = after(state, broken, light = null, now = 2_000, graceLeft = graceLeft)
+                val skipped = after(state, CheckOutcome.Skipped(broken.reason), light = null, now = 2_000, graceLeft = graceLeft)
+                val where = "$state, $graceLeft ms left"
+                assertEquals(where, skipped.state, failed.state)
+                assertNull(where, failed.lock)
+                assertEquals(where, Counter.Failed, failed.counter)
+                assertEquals(where, "Check failed (IllegalStateException: boom)", failed.log)
+                seen++
+            }
+        }
+        assertEquals(54 * 2, seen)
+    }
+
+    @Test
+    fun `a failed check counts as no face at every boundary of the light, and with the sudden-darkness lock off`() {
+        for (prev in listOf(null, 49.9f, 50f, 62.5f, 150f)) {
+            for (light in listOf(0f, 0.5f, 20f, 25f, 25.1f, 39.9f, 40f)) {
+                for (dark in listOf(true, false)) {
+                    for (k in listOf(0, 1)) {
+                        val s = settings.copy(lockOnSuddenDark = dark, noFaceToLock = k)
+                        val failed = after(state(prevLight = prev), broken, light, s, now = 2_000)
+                        val noFace = after(state(prevLight = prev), CheckOutcome.NoFace(broken.reason), light, s, now = 2_000)
+                        val where = "$prev -> $light, sudden-darkness lock $dark, no-face lock $k"
+                        assertEquals(where, noFace.state, failed.state)
+                        assertEquals(where, noFace.lock, failed.lock)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `after a failed check without a picture the next check comes a full interval later, whatever the wait was`() {
+        for (wait in listOf(retry, interval, 2 * interval)) {
+            val step = after(fresh.waiting(wait), broken, light = null, now = 100_000)
+            assertEquals("after a wait of $wait", interval, step.state.delayMs)
+            assertEquals("after a wait of $wait", 100_000 + interval, step.state.dueAtMs)
+        }
+    }
+
+    @Test
+    fun `a failed check that pays a lock that was put off says so in the log`() {
+        val step = after(state(owedLock = "unrecognized face"), broken, 120f, settings.copy(noFaceToLock = 0), now = 20_000)
+        assertEquals("unrecognized face", step.lock)
+        assertEquals("Check failed (IllegalStateException: boom, light 120)" + GuardPolicy.OWED, step.log)
+    }
+
+    @Test
+    fun `a failed check is not held to be too dark for what its text says`() {
+        // "Too dark" is a finding of the face engine. A failure that happens to carry those words is not one.
+        val tooDark = CheckOutcome.Failed(GuardPolicy.TOO_DARK)
+        assertEquals(1, after(fresh, tooDark, 120f).state.noFaces)
+        assertEquals(0, after(fresh, CheckOutcome.NoFace(GuardPolicy.TOO_DARK), 120f).state.noFaces)
+    }
+
+    @Test
+    fun `a check that only got to raise the exposure does not lock for sudden darkness`() {
+        // A dim room whose light does not change. The check before went on to judge a frame at
+        // raised exposure, at 60. This one measured its first frame at 20, raised the exposure,
+        // and got no further frame in time.
+        val frames = CheckFrames(threshold = 0.45f, dimThreshold = 0.30f)
+        assertTrue(frames.begin(350))
+        frames.measured(20f)
+        frames.exposureChanged(350)
+        val looked = frames.result()
+        val step = after(state(prevLight = 60f), looked.outcome, looked.light)
+        assertNull(step.log, step.lock)
+        assertEquals("Check failed (no picture was judged in time)", step.log)
+        assertEquals("the reading from before stands", 60f, step.state.prevLight)
+    }
+
+    @Test
+    fun `the log says that a check failed, and what that counted for`() {
+        val noLock = settings.copy(noFaceToLock = 0)
+        assertEquals("Check failed (IllegalStateException: boom, light 120)", after(fresh, broken, 120f, noLock).log)
+        assertEquals("Check failed (IllegalStateException: boom, light 120), counted as no face 1/3", after(fresh, broken, 120f).log)
+        assertEquals("Check failed (IllegalStateException: boom, light 30), low light, not counted", after(fresh, broken, 30f).log)
+        assertEquals(
+            "Sudden darkness (light 120 → 8), face not confirmed: check failed (IllegalStateException: boom)",
+            after(state(prevLight = 120f), broken, 8f).log,
+        )
+        assertEquals("a check that saw no face is worded as before", "No face (no face, light 120), 1/3", after(fresh, nobody, 120f).log)
+    }
+
+    @Test
+    fun `a reason with a percent sign is logged as it is`() {
+        val odd = CheckOutcome.Failed("100% wrong %d")
+        assertEquals("Check failed (100% wrong %d, light 120), counted as no face 1/3", after(fresh, odd, 120f).log)
+        assertEquals("Check failed (100% wrong %d)", after(fresh, odd, light = null).log)
+        assertEquals(
+            "Sudden darkness (light 120 → 8), face not confirmed: check failed (100% wrong %d)",
+            after(state(prevLight = 120f), odd, 8f).log,
+        )
+    }
+
+    @Test
+    fun `failed checks in usable light lock when the no-face lock is on, as they did when they were called no face`() {
+        var state = fresh
+        repeat(2) {
+            val step = after(state, broken, 120f)
+            assertNull(step.lock)
+            state = step.state
+        }
+        val third = after(state, broken, 120f)
+        assertEquals("no face seen 3 times", third.lock)
+        assertEquals(Counter.Failed, third.counter)
+    }
+
+    @Test
+    fun `a failed check leaves the count of unrecognised faces as it was`() {
+        assertEquals(1, after(state(misses = 1), broken, 120f).state.misses)
+        assertEquals(1, after(state(misses = 1), broken, light = null).state.misses)
+    }
+
+    @Test
+    fun `a failed check with a picture pays a lock that was put off, and one without a picture does not`() {
+        val owing = state(owedLock = "unrecognized face")
+        val paid = after(owing, broken, 120f, settings.copy(noFaceToLock = 0))
+        assertEquals("unrecognized face", paid.lock)
+        assertNull(paid.state.owedLock)
+
+        val notPaid = after(owing, broken, light = null)
+        assertNull(notPaid.lock)
+        assertEquals("unrecognized face", notPaid.state.owedLock)
+        assertEquals("and it is tried again soon", retry, notPaid.state.delayMs)
+    }
+
+    @Test
+    fun `a failed check without a picture leaves the camera's last reading as it was`() {
+        assertEquals(30f, after(state(prevLight = 30f), broken, light = null).state.prevLight)
+        assertEquals(8f, after(state(prevLight = 30f), broken, light = 8f).state.prevLight)
+    }
+
+    // Checks that keep failing
+
+    private fun check(
+        session: GuardPolicy.Session,
+        outcome: CheckOutcome,
+        light: Float? = 120f,
+        now: Long = 100_000,
+        s: GuardPolicy.Settings = settings.copy(noFaceToLock = 0),
+    ) = GuardPolicy.afterCheck(session, outcome, light, s, now)
+
+    /** The session after [n] failed checks with no face judged in between. */
+    private fun afterFailed(n: Int, from: GuardPolicy.Session = began, s: GuardPolicy.Settings = settings.copy(noFaceToLock = 0)): GuardPolicy.Session =
+        (1..n).fold(from) { session, _ -> check(session, broken, s = s).session }
+
+    private val busy = CheckOutcome.Skipped("camera busy or unavailable")
+
+    @Test
+    fun `the session after a check holds the state of its step, and nothing else changes`() {
+        val waiting = began.copy(unlockedAtMs = 50_000, pause = null, earphoneWait = GuardPolicy.EarphoneWait(50_000, mapOf("AA:01" to "Buds")))
+        for (outcome in listOf(match, stranger, nobody, broken, busy, CheckOutcome.Interrupted)) {
+            val checked = check(waiting, outcome)
+            assertEquals("$outcome", checked.step.state, checked.session.state)
+            assertEquals("$outcome", waiting.copy(state = checked.step.state, failedSinceJudged = checked.session.failedSinceJudged), checked.session)
+            assertEquals("$outcome", checked.step.log, checked.log.first())
+        }
+    }
+
+    @Test
+    fun `the third failed check warns, and only that one`() {
+        var session = began
+        for (n in 1..12) {
+            val checked = check(session, broken)
+            assertEquals(n, checked.session.failedSinceJudged)
+            assertFalse("at $n", checked.allClear)
+            if (n == 3) {
+                assertEquals(
+                    "3 checks have failed since a face was last judged (IllegalStateException: boom). Open the app to see the log.",
+                    checked.warn,
+                )
+                assertEquals(
+                    listOf("Check failed (IllegalStateException: boom, light 120)", "Warned: 3 checks have failed since a face was last judged"),
+                    checked.log,
+                )
+            } else {
+                assertNull("at $n", checked.warn)
+                assertEquals("at $n", listOf("Check failed (IllegalStateException: boom, light 120)"), checked.log)
+            }
+            session = checked.session
+        }
+    }
+
+    @Test
+    fun `a failed check without a picture counts as well`() {
+        val third = check(afterFailed(2), broken, light = null)
+        assertEquals(3, third.session.failedSinceJudged)
+        assertNotNull(third.warn)
+        assertEquals(
+            listOf("Check failed (IllegalStateException: boom)", "Warned: 3 checks have failed since a face was last judged"),
+            third.log,
+        )
+    }
+
+    @Test
+    fun `a failed check that locks, or whose lock is put off, counts and warns like any other`() {
+        val third = check(afterFailed(2, s = settings), broken, s = settings)
+        assertEquals("no face seen 3 times", third.step.lock)
+        assertEquals(3, third.session.failedSinceJudged)
+        assertNotNull(third.warn)
+
+        val justUnlocked = afterFailed(2, s = settings).copy(unlockedAtMs = 95_000)
+        val putOff = check(justUnlocked, broken, s = settings)
+        assertNull(putOff.step.lock)
+        assertEquals("no face seen 3 times", putOff.session.state.owedLock)
+        assertEquals(3, putOff.session.failedSinceJudged)
+        assertNotNull(putOff.warn)
+        assertEquals(
+            listOf(
+                "Check failed (IllegalStateException: boom, light 120), counted as no face 3/3" + GuardPolicy.PUT_OFF,
+                "Warned: 3 checks have failed since a face was last judged",
+            ),
+            putOff.log,
+        )
+
+        // The check after the time is over has failed too. It pays the lock, and counts.
+        val paid = check(putOff.session, broken, now = 106_000, s = settings)
+        assertEquals("no face seen 3 times", paid.step.lock)
+        assertEquals(4, paid.session.failedSinceJudged)
+        assertNull(paid.warn)
+    }
+
+    @Test
+    fun `a check that judged a face ends the count, and takes the warning away if there was one`() {
+        for (outcome in listOf(match, stranger)) {
+            val afterTwo = check(afterFailed(2), outcome)
+            assertEquals("$outcome", 0, afterTwo.session.failedSinceJudged)
+            assertFalse("$outcome: there was no warning to take away", afterTwo.allClear)
+            assertEquals("$outcome", listOf(afterTwo.step.log), afterTwo.log)
+
+            // Three is where the warning came, so from three on there is one to take away.
+            for (n in listOf(3, 4)) {
+                val afterWarning = check(afterFailed(n), outcome)
+                assertEquals("$outcome after $n", 0, afterWarning.session.failedSinceJudged)
+                assertTrue("$outcome after $n", afterWarning.allClear)
+                assertNull("$outcome after $n", afterWarning.warn)
+                assertEquals("$outcome after $n", listOf(afterWarning.step.log, "Checks work again, after $n that failed"), afterWarning.log)
+            }
+        }
+    }
+
+    @Test
+    fun `an unrecognised face that locks ends the count and takes the warning away like any face that was judged`() {
+        val oneMissLocks = settings.copy(missesToLock = 1, noFaceToLock = 0)
+        val checked = check(afterFailed(3), stranger, s = oneMissLocks)
+        assertEquals("unrecognized face", checked.step.lock)
+        assertEquals(0, checked.session.failedSinceJudged)
+        assertTrue(checked.allClear)
+        assertEquals(listOf(checked.step.log, "Checks work again, after 3 that failed"), checked.log)
+    }
+
+    @Test
+    fun `a check that saw no face, could not look or was interrupted leaves the count as it is`() {
+        for (outcome in listOf(nobody, CheckOutcome.NoFace(GuardPolicy.TOO_DARK), busy, Looked.NOTHING_REGISTERED.outcome, CheckOutcome.Interrupted)) {
+            for (n in listOf(0, 2, 3, 5)) {
+                val checked = check(afterFailed(n), outcome)
+                assertEquals("$outcome after $n", n, checked.session.failedSinceJudged)
+                assertNull("$outcome after $n", checked.warn)
+                assertFalse("$outcome after $n", checked.allClear)
+                assertEquals("$outcome after $n", listOf(checked.step.log), checked.log)
+            }
+        }
+    }
+
+    @Test
+    fun `an empty room between failed checks neither puts the warning off nor takes it away`() {
+        // A face engine that breaks on faces still answers "no face" when nobody is in view.
+        var session = began
+        for (outcome in listOf(broken, nobody, broken, nobody, busy)) session = check(session, outcome).session
+        val third = check(session, broken)
+        assertNotNull(third.warn)
+        val empty = check(third.session, nobody)
+        assertFalse(empty.allClear)
+        assertEquals(3, empty.session.failedSinceJudged)
+        assertEquals(listOf("No face (no face, light 120)"), empty.log)
+    }
+
+    @Test
+    fun `the count of failed checks outlives an unlock, a time away, a short break, a pause and a lock for lost earphones`() {
+        val two = afterFailed(2)
+        val unlocked = back(two, UnlockTracker.Return.Unlocked, now = 200_000).session
+        assertEquals(2, unlocked.failedSinceJudged)
+        val away = back(unlocked, UnlockTracker.Return.LongBreak, now = 300_000).session
+        assertEquals(2, away.failedSinceJudged)
+        assertEquals("a screen that only went off and on", 2, back(away, UnlockTracker.Return.ShortBreak, now = 305_000).session.failedSinceJudged)
+        val paused = GuardPolicy.pauseIs(away, wifi, nowMs = 310_000, intervalMs = interval).session
+        val resumed = GuardPolicy.pauseIs(paused, null, nowMs = 320_000, intervalMs = interval).session
+        assertEquals(2, resumed.failedSinceJudged)
+        val earphones = GuardPolicy.earphonesLost(resumed, mapOf("AA:01" to "Buds"), lostAtMs = 398_000, nowMs = 400_000)
+        assertNotNull(earphones.lock)
+        assertEquals(2, earphones.session.failedSinceJudged)
+        assertNotNull("the next failed check is the third", check(earphones.session, broken, now = 400_000).warn)
+    }
+
+    @Test
+    fun `after a warning was taken away, failed checks warn again at the third`() {
+        val worksAgain = check(afterFailed(3), match).session
+        assertNull(check(afterFailed(1, from = worksAgain), broken).warn)
+        assertNotNull(check(afterFailed(2, from = worksAgain), broken).warn)
+    }
+
+    @Test
+    fun `what went wrong is named by its kind and its message, on one line and not too long`() {
+        assertEquals("IllegalStateException: boom", failureText(IllegalStateException("boom")))
+        assertEquals("IllegalStateException", failureText(IllegalStateException()))
+        assertEquals("OutOfMemoryError", failureText(OutOfMemoryError()))
+        assertEquals("IllegalStateException", failureText(IllegalStateException("  ")))
+        assertEquals("RuntimeException: first line second line", failureText(RuntimeException(" first line\n  second line\t")))
+        // A class without a name of its own, as an anonymous one, goes by its full name.
+        val anonymous = object : RuntimeException("odd") {}
+        assertEquals("", anonymous.javaClass.simpleName)
+        assertEquals(anonymous.javaClass.name + ": odd", failureText(anonymous))
+        val long = failureText(IllegalStateException("x".repeat(1_000)))
+        assertEquals(200, long.length)
+        assertEquals("IllegalStateException: " + "x".repeat(177), long)
+    }
+
+    @Test
+    fun `a check that ended without a picture to go by comes without a reading`() {
+        assertEquals(Looked(CheckOutcome.Failed("the check took too long"), light = null), Looked.TOOK_TOO_LONG)
+        assertEquals(
+            Looked(CheckOutcome.Failed("camera error: IllegalStateException: Camera is closed"), light = null),
+            Looked.cameraError(IllegalStateException("Camera is closed")),
+        )
+        assertEquals(Looked(CheckOutcome.Failed("no picture was judged in time"), light = null), Looked.NOT_JUDGED)
+        assertEquals(Looked(CheckOutcome.Skipped("camera busy or unavailable"), light = null), Looked.NO_FRAME)
+        assertEquals(Looked(CheckOutcome.Skipped("no face enrolled"), light = null), Looked.NOTHING_REGISTERED)
+        assertEquals(Looked(CheckOutcome.Interrupted, light = null), Looked.INTERRUPTED)
     }
 }

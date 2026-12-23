@@ -92,7 +92,19 @@ fun CameraScreen(mode: CameraMode, adding: Boolean = false, onFinished: (List<Fl
                 FrameSource.adjustExposure(FrameSource.brightness(frame))
                 engine.analyze(frame)
             } catch (e: Throwable) {
-                FaceResult.NoFace("error: ${e.javaClass.simpleName}: ${e.message}")
+                // Something went wrong. Say so, and don't call it "no face".
+                val text = "Could not read this picture: ${failureText(e)}"
+                val n = frames.incrementAndGet()
+                main.post {
+                    frameCount = n
+                    // While registering, the prompt for the next sample stays above it.
+                    status = if (mode == CameraMode.Enroll) "${PROMPTS.getOrElse(taken.get()) { "" }}\n($text)" else text
+                }
+                if (mode == CameraMode.Test && now - lastLogged.get() > 3000) {
+                    lastLogged.set(now)
+                    Stats.log("Test: $text")
+                }
+                return@setAnalyzer
             }
             val n = frames.incrementAndGet()
             main.post { frameCount = n }
