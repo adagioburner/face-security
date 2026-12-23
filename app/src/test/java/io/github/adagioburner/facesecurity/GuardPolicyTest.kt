@@ -4,6 +4,7 @@ import io.github.adagioburner.facesecurity.GuardPolicy.Counter
 import io.github.adagioburner.facesecurity.GuardPolicy.State
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -22,16 +23,22 @@ class GuardPolicyTest {
     private val fresh = GuardPolicy.start(nowMs = 0, waitMs = interval)
 
     /** A state as a check at time 0 would leave it: the next check is due when the wait is over. */
-    private fun state(misses: Int = 0, noFaces: Int = 0, prevLight: Float? = null, delayMs: Long = interval) =
-        State(misses, noFaces, prevLight, delayMs, dueAtMs = delayMs)
+    private fun state(misses: Int = 0, noFaces: Int = 0, prevLight: Float? = null, delayMs: Long = interval, owedLock: String? = null) =
+        State(misses, noFaces, prevLight, owedLock, delayMs, dueAtMs = delayMs)
 
     private fun State.waiting(delayMs: Long, from: Long = 0) = copy(delayMs = delayMs, dueAtMs = from + delayMs)
 
-    private fun after(state: State, outcome: CheckOutcome, light: Float? = 120f, s: GuardPolicy.Settings = settings, now: Long = 0) =
-        GuardPolicy.afterCheck(state, outcome, light, s, now)
+    private fun after(
+        state: State,
+        outcome: CheckOutcome,
+        light: Float? = 120f,
+        s: GuardPolicy.Settings = settings,
+        now: Long = 0,
+        graceLeft: Long = 0,
+    ) = GuardPolicy.afterCheck(state, outcome, light, s, now, graceLeft)
 
-    private fun skipInDark(lux: Float?, prevLight: Float?, enabled: Boolean = true) =
-        GuardPolicy.skipCameraInDark(enabled, lux, prevLight)
+    private fun skipInDark(lux: Float?, prevLight: Float?, enabled: Boolean = true, owedLock: String? = null) =
+        GuardPolicy.skipCameraInDark(enabled, lux, state(prevLight = prevLight, owedLock = owedLock))
 
     private val match = CheckOutcome.Match(0.71f)
     private val stranger = CheckOutcome.Mismatch(0.12f)
@@ -337,7 +344,8 @@ class GuardPolicyTest {
 
     @Test
     fun `a real unlock starts afresh with a full interval before the first check`() {
-        assertEquals(GuardPolicy.start(9_000, interval), GuardPolicy.backInUse(used, UnlockTracker.Return.Unlocked, nowMs = 9_000, intervalMs = interval))
+        val owing = used.copy(owedLock = "unrecognized face")
+        assertEquals(GuardPolicy.start(9_000, interval), GuardPolicy.backInUse(owing, UnlockTracker.Return.Unlocked, nowMs = 9_000, intervalMs = interval))
     }
 
     @Test
@@ -367,6 +375,16 @@ class GuardPolicyTest {
         assertEquals(used.misses, back.misses)
         assertEquals(used.noFaces, back.noFaces)
         assertNull(back.prevLight)
+    }
+
+    @Test
+    fun `a lock that is owed stays owed over a short break and over a long one`() {
+        val owing = used.copy(owedLock = "unrecognized face")
+        for (kind in listOf(UnlockTracker.Return.ShortBreak, UnlockTracker.Return.LongBreak)) {
+            val back = GuardPolicy.backInUse(owing, kind, nowMs = 500_000, intervalMs = interval)
+            assertEquals("$kind", "unrecognized face", back.owedLock)
+            assertEquals("$kind", "unrecognized face", after(back, nobody, light = 30f, now = 500_500).lock)
+        }
     }
 
     @Test
@@ -403,7 +421,7 @@ class GuardPolicyTest {
     fun `switching the screen off and on does not hide a sudden drop into darkness`() {
         var state = after(fresh, match, light = 150f).state
         state = GuardPolicy.backInUse(state, UnlockTracker.Return.ShortBreak, nowMs = 20_000, intervalMs = interval)
-        assertFalse(GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, prevLight = state.prevLight))
+        assertFalse(GuardPolicy.skipCameraInDark(enabled = true, lux = 0f, state = state))
         assertEquals("sudden darkness", after(state, nobody, light = 8f, now = 23_000).lock)
     }
 
@@ -417,6 +435,214 @@ class GuardPolicyTest {
         assertEquals(0L, GuardPolicy.graceLeftMs(sinceUnlockMs = 10_000))
         assertEquals(0L, GuardPolicy.graceLeftMs(sinceUnlockMs = 3_600_000))
         assertEquals("never longer than ten seconds", 10_000L, GuardPolicy.graceLeftMs(sinceUnlockMs = -5))
+    }
+
+    @Test
+    fun `a lock that falls into the time after an unlock is owed, and the next check comes when that time ends`() {
+        val first = after(fresh, stranger, now = 3_000, graceLeft = 7_000)
+        assertNull(first.state.owedLock)
+        val second = after(first.state, stranger, now = 8_000, graceLeft = 2_000)
+        assertNull(second.lock)
+        assertEquals("unrecognized face", second.state.owedLock)
+        assertEquals(10_000L, second.state.dueAtMs)
+        assertEquals("Not you (score %.2f, light %.0f), 2/2".format(0.12f, 120f) + GuardPolicy.PUT_OFF, second.log)
+        assertEquals(Counter.Misses, second.counter)
+    }
+
+    @Test
+    fun `the check after a lock was put off comes no sooner than a second later`() {
+        val step = after(state(misses = 1), stranger, now = 9_900, graceLeft = 100)
+        assertEquals(10_900L, step.state.dueAtMs)
+    }
+
+    @Test
+    fun `a lock that is put off does not hold back the check that was coming anyway`() {
+        // The usual re-check falls inside the time after the unlock. It still comes, so that the
+        // first check to end after that time is never later than it used to be.
+        val step = after(state(misses = 1), stranger, now = 2_000, graceLeft = 8_000)
+        assertEquals("unrecognized face", step.state.owedLock)
+        assertEquals(2_000 + retry, step.state.dueAtMs)
+        val next = after(step.state, stranger, now = 7_500, graceLeft = 2_500)
+        assertNull(next.lock)
+        assertEquals("unrecognized face", next.state.owedLock)
+        assertEquals("then when the time ends", 10_000L, next.state.dueAtMs)
+        assertEquals("unrecognized face", after(next.state, stranger, now = 10_600).lock)
+    }
+
+    @Test
+    fun `an owed lock happens at the first check after that time that does not see the owner`() {
+        val owing = state(owedLock = "unrecognized face")
+        for (outcome in listOf(stranger, nobody, CheckOutcome.NoFace(GuardPolicy.TOO_DARK))) {
+            for (light in listOf(8f, 30f, 120f)) {
+                val step = after(owing, outcome, light)
+                assertEquals("$outcome $light", "unrecognized face", step.lock)
+                assertNull(step.state.owedLock)
+                assertEquals(0, step.state.misses)
+                assertEquals(0, step.state.noFaces)
+                assertTrue(step.log, step.log.endsWith(GuardPolicy.OWED))
+            }
+        }
+    }
+
+    @Test
+    fun `an owed lock is cancelled when the owner is seen`() {
+        val step = after(state(owedLock = "sudden darkness"), match)
+        assertNull(step.lock)
+        assertNull(step.state.owedLock)
+        assertNull(after(step.state, nobody).lock)
+    }
+
+    @Test
+    fun `a check that could not look leaves the lock owed and is tried again soon`() {
+        val owing = state(owedLock = "unrecognized face")
+        for (outcome in listOf(CheckOutcome.Skipped("camera busy or unavailable"), CheckOutcome.Interrupted)) {
+            val step = after(owing, outcome, now = 12_000)
+            assertNull("$outcome", step.lock)
+            assertEquals("unrecognized face", step.state.owedLock)
+            assertEquals(12_000 + retry, step.state.dueAtMs)
+        }
+    }
+
+    @Test
+    fun `a check that could not look inside the time after an unlock does not push the owed check past its end`() {
+        val slowRetry = settings.copy(retryMs = 15_000)
+        val owing = state(owedLock = "unrecognized face")
+        for (outcome in listOf(CheckOutcome.Skipped("camera busy or unavailable"), CheckOutcome.Interrupted)) {
+            val step = after(owing, outcome, s = slowRetry, now = 6_500, graceLeft = 3_500)
+            assertEquals("$outcome", "unrecognized face", step.state.owedLock)
+            assertEquals("$outcome", 10_000L, step.state.dueAtMs)
+        }
+    }
+
+    @Test
+    fun `with a lock owed, a check that could not look is tried again after the shorter of the two waits`() {
+        // The sliders allow a re-check time that is longer than the interval.
+        val quick = settings.copy(intervalMs = 10_000, retryMs = 15_000)
+        val step = after(state(owedLock = "unrecognized face"), CheckOutcome.Skipped("camera busy or unavailable"), s = quick, now = 40_000)
+        assertEquals(50_000L, step.state.dueAtMs)
+    }
+
+    @Test
+    fun `an owed lock stays owed through further checks inside that time`() {
+        var state = state(owedLock = "sudden darkness")
+        val step = after(state, nobody, now = 4_000, graceLeft = 6_000)
+        assertNull(step.lock)
+        assertEquals("sudden darkness", step.state.owedLock)
+        assertEquals(10_000L, step.state.dueAtMs)
+        assertTrue(step.log.endsWith(GuardPolicy.PUT_OFF))
+        state = step.state
+        assertEquals("sudden darkness", after(state, nobody, now = 10_000).lock)
+    }
+
+    @Test
+    fun `a sudden-darkness lock that was put off still happens when the light is back but the owner is not seen`() {
+        val step = after(state(prevLight = 150f), nobody, light = 8f, now = 3_000, graceLeft = 7_000)
+        assertNull(step.lock)
+        assertEquals("sudden darkness", step.state.owedLock)
+        assertEquals("Sudden darkness (light %.0f → %.0f), face not confirmed".format(150f, 8f) + GuardPolicy.PUT_OFF, step.log)
+        assertEquals("sudden darkness", after(step.state, nobody, light = 140f, now = 10_000).lock)
+    }
+
+    @Test
+    fun `the camera is not left off in the dark while a lock is owed`() {
+        assertTrue(skipInDark(lux = 0f, prevLight = 8f))
+        assertFalse(skipInDark(lux = 0f, prevLight = 8f, owedLock = "sudden darkness"))
+    }
+
+    /** States, results and light levels that between them reach every rule. */
+    private fun everyCase(): List<Triple<State, CheckOutcome, Float?>> {
+        val states = listOf(0, 1, 2).flatMap { misses ->
+            listOf(0, 2, 3).flatMap { noFaces ->
+                listOf(null, 20f, 150f).flatMap { prevLight ->
+                    listOf(null, "unrecognized face").map { owed -> state(misses, noFaces, prevLight, owedLock = owed) }
+                }
+            }
+        }
+        val outcomes = listOf(
+            match, stranger, nobody, CheckOutcome.NoFace(GuardPolicy.TOO_DARK),
+            CheckOutcome.Skipped("timeout"), CheckOutcome.Interrupted,
+        )
+        val lights = listOf(null, 8f, 30f, 120f)
+        return states.flatMap { state -> outcomes.flatMap { outcome -> lights.map { light -> Triple(state, outcome, light) } } }
+    }
+
+    @Test
+    fun `the time after an unlock changes nothing when no lock is due or owed`() {
+        var seen = 0
+        for ((state, outcome, light) in everyCase()) {
+            val usual = after(state, outcome, light, now = 2_000, graceLeft = 0)
+            if (usual.lock != null || state.owedLock != null) continue
+            assertEquals("$state $outcome $light", usual, after(state, outcome, light, now = 2_000, graceLeft = 8_000))
+            seen++
+        }
+        assertTrue(seen > 100)
+    }
+
+    @Test
+    fun `no check locks inside the time after an unlock, and none loses its lock`() {
+        var seen = 0
+        for ((state, outcome, light) in everyCase()) {
+            val usual = after(state, outcome, light, now = 2_000, graceLeft = 0)
+            val inside = after(state, outcome, light, now = 2_000, graceLeft = 8_000)
+            val where = "$state $outcome $light"
+            assertNull(where, inside.lock)
+            assertEquals(where, usual.counter, inside.counter)
+            if (usual.lock == null) continue
+            // The same lock is owed. The next check comes when the time ends, or when the usual
+            // rules would run it if that is sooner. After that time it locks unless it sees the owner.
+            assertEquals(where, usual.lock, inside.state.owedLock)
+            assertEquals(where, minOf(10_000L, usual.state.dueAtMs), inside.state.dueAtMs)
+            assertTrue(where, inside.log.endsWith(GuardPolicy.PUT_OFF))
+            // (It may lock for a reason of its own instead, if one comes due at that very check.)
+            assertNotNull(where, after(inside.state, nobody, now = 10_000).lock)
+            assertNotNull(where, after(inside.state, stranger, now = 10_000).lock)
+            assertEquals(where, usual.lock, after(inside.state, nobody, light = 30f, now = 10_000).lock)
+            assertNull(where, after(inside.state, match, now = 10_000).lock)
+            seen++
+        }
+        assertTrue(seen > 40)
+    }
+
+    @Test
+    fun `with a lock owed or put off, the next check is never later than the usual rules would run it`() {
+        for ((state, outcome, light) in everyCase()) {
+            for (graceLeft in listOf(0L, 400L, 4_000L, 9_000L)) {
+                val usual = after(state, outcome, light, now = 6_000, graceLeft = 0)
+                val step = after(state, outcome, light, now = 6_000, graceLeft = graceLeft)
+                val where = "$state $outcome $light $graceLeft"
+                assertTrue(where, step.state.dueAtMs <= after(state.copy(owedLock = null), outcome, light, now = 6_000).state.dueAtMs)
+                assertTrue(where, step.state.dueAtMs <= usual.state.dueAtMs)
+                if (step.state.owedLock != null && graceLeft > 0) {
+                    assertTrue("$where: by the end of that time, or a second from now", step.state.dueAtMs <= 6_000 + maxOf(graceLeft, 1_000))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `whatever happens, an owed lock is only ever cleared by a lock or by seeing the owner`() {
+        for ((state, outcome, light) in everyCase()) {
+            if (state.owedLock == null) continue
+            for (graceLeft in listOf(0L, 4_000L)) {
+                val step = after(state, outcome, light, now = 6_000, graceLeft = graceLeft)
+                val cleared = step.state.owedLock == null
+                assertEquals("$state $outcome $light $graceLeft", cleared, step.lock != null || outcome is CheckOutcome.Match)
+            }
+        }
+    }
+
+    // A check that ended without a picture
+
+    @Test
+    fun `a check that ended without a picture does not pay a lock that was put off`() {
+        // An error while the frame was read comes out as "no face" with no light level.
+        val failed = CheckOutcome.NoFace("error: IllegalStateException: Image is already closed")
+        val owing = state(owedLock = "unrecognized face")
+        val step = after(owing, failed, light = null, now = 10_000)
+        assertNull(step.lock)
+        assertEquals("unrecognized face", step.state.owedLock)
+        assertEquals("tried again after the retry time", 10_000 + retry, step.state.dueAtMs)
+        assertEquals("unrecognized face", after(step.state, nobody, light = 30f, now = 15_000).lock)
     }
 
     // The session: what the loop remembers besides the state of the checks
@@ -461,6 +687,29 @@ class GuardPolicyTest {
     }
 
     @Test
+    fun `an unlock drops a lock that was put off, and the log says so`() {
+        val owing = began.copy(state = used.copy(owedLock = "sudden darkness"))
+        val turn = back(owing, UnlockTracker.Return.Unlocked, now = 50_000)
+        assertNull(turn.session.state.owedLock)
+        assertEquals("The lock that was put off (sudden darkness) is dropped: the phone was unlocked", turn.log.last())
+        assertEquals(2, turn.log.size)
+    }
+
+    @Test
+    fun `a check of the session is judged by the time since its own unlock`() {
+        val oneMissLocks = settings.copy(missesToLock = 1)
+        val unlocked = back(began, UnlockTracker.Return.Unlocked, now = 50_000).session
+        val inside = GuardPolicy.afterCheck(unlocked, stranger, 120f, oneMissLocks, nowMs = 56_000)
+        assertNull(inside.lock)
+        assertEquals("unrecognized face", inside.state.owedLock)
+        assertEquals("when the ten seconds end, which is before the re-check", 60_000L, inside.state.dueAtMs)
+
+        val outside = GuardPolicy.afterCheck(unlocked, stranger, 120f, oneMissLocks, nowMs = 60_000)
+        assertEquals("unrecognized face", outside.lock)
+        assertEquals("with no unlock on record a lock is never put off", "unrecognized face", GuardPolicy.afterCheck(began, stranger, 120f, oneMissLocks, nowMs = 3_000).lock)
+    }
+
+    @Test
     fun `a pause that begins is logged once, and every pass of it is a fresh start`() {
         val first = GuardPolicy.pauseIs(began.copy(state = used), wifi, nowMs = 5_000, intervalMs = interval)
         assertEquals(listOf("Paused: on trusted Wi-Fi"), first.log)
@@ -470,6 +719,14 @@ class GuardPolicyTest {
         val second = GuardPolicy.pauseIs(first.session, wifi, nowMs = 35_000, intervalMs = interval)
         assertEquals(emptyList<String>(), second.log)
         assertEquals(GuardPolicy.start(35_000, interval), second.session.state)
+    }
+
+    @Test
+    fun `a pause drops a lock that was put off, and the log says so`() {
+        val owing = began.copy(state = used.copy(owedLock = "unrecognized face"))
+        val turn = GuardPolicy.pauseIs(owing, wifi, nowMs = 5_000, intervalMs = interval)
+        assertEquals(listOf("Paused: on trusted Wi-Fi", "The lock that was put off (unrecognized face) is dropped: checks are paused"), turn.log)
+        assertNull(turn.session.state.owedLock)
     }
 
     @Test
@@ -539,5 +796,199 @@ class GuardPolicyTest {
         val onCamera = GuardPolicy.pauseIs(returned, appCamera, nowMs = 90_000, intervalMs = interval).session
         assertFalse(onCamera.awayWhilePaused)
         assertEquals(130_000L, GuardPolicy.pauseIs(onCamera, null, nowMs = 100_000, intervalMs = interval).session.state.dueAtMs)
+    }
+
+    // Earphones that disconnected
+
+    private val unlockedAt50 = began.copy(unlockedAtMs = 50_000)
+    private val buds = mapOf("AA:01" to "Buds")
+    private val pods = mapOf("BB:02" to "Pods")
+
+    /** Earphones lost: reported at [at], two seconds after they went. */
+    private fun lost(session: GuardPolicy.Session, pairs: Map<String, String>, at: Long) =
+        GuardPolicy.earphonesLost(session, pairs, lostAtMs = at - 2_000, nowMs = at)
+
+    private fun waitOver(
+        session: GuardPolicy.Session,
+        unlockedAtMs: Long = 50_000,
+        now: Long = unlockedAtMs + 10_000,
+        settingOn: Boolean = true,
+        onTrustedWifi: Boolean = false,
+        lockedAlready: Boolean = false,
+        connected: Set<String> = emptySet(),
+    ) = GuardPolicy.earphoneWaitOver(session, unlockedAtMs, now, settingOn, onTrustedWifi, lockedAlready, connected)
+
+    @Test
+    fun `earphones lost outside the time after an unlock lock at once`() {
+        for (session in listOf(began, unlockedAt50)) {
+            val step = lost(session, buds, at = 60_000)
+            assertEquals(GuardPolicy.EarphoneStep(session, lock = "Buds disconnected"), step)
+        }
+    }
+
+    @Test
+    fun `earphones lost in the time after an unlock wait for it to end`() {
+        val step = lost(unlockedAt50, buds, at = 53_500)
+        assertNull(step.lock)
+        assertEquals(GuardPolicy.EarphoneTimer(inMs = 6_500, unlockedAtMs = 50_000), step.timer)
+        assertEquals("Will lock (Buds disconnected) in 7 s: the phone was unlocked just now", step.log)
+        assertEquals(GuardPolicy.EarphoneWait(unlockedAtMs = 50_000, lost = buds), step.session.earphoneWait)
+    }
+
+    @Test
+    fun `earphones that went before the phone was unlocked do not lock it`() {
+        // They dropped while the phone was locked, and the report came just after the unlock.
+        val step = GuardPolicy.earphonesLost(unlockedAt50, buds, lostAtMs = 49_500, nowMs = 51_500)
+        assertEquals(
+            GuardPolicy.EarphoneStep(unlockedAt50, log = "Did not lock (Buds disconnected): that was before the phone was unlocked"),
+            step,
+        )
+        // The report can come much later, if the phone slept in between.
+        assertNull(GuardPolicy.earphonesLost(unlockedAt50, buds, lostAtMs = 49_500, nowMs = 3_600_000).lock)
+        // Nothing else changes: a lock that a check had put off stays owed, and a lock that waits goes on waiting.
+        val owing = unlockedAt50.copy(state = state(misses = 2, owedLock = "unrecognized face"))
+        assertEquals(owing, GuardPolicy.earphonesLost(owing, buds, lostAtMs = 49_500, nowMs = 51_500).session)
+        val waiting = lost(owing, pods, at = 53_000).session
+        assertEquals(waiting, GuardPolicy.earphonesLost(waiting, buds, lostAtMs = 49_500, nowMs = 54_000).session)
+        // At the moment of the unlock or after it, they count.
+        assertNotNull(GuardPolicy.earphonesLost(unlockedAt50, buds, lostAtMs = 50_000, nowMs = 52_000).timer)
+        assertEquals("Buds disconnected", GuardPolicy.earphonesLost(unlockedAt50, buds, lostAtMs = 50_000, nowMs = 60_000).lock)
+    }
+
+    @Test
+    fun `a timer that runs out early does not lock inside the time after the unlock`() {
+        // A check has put a lock off as well. An early timer leaves that owed.
+        val owing = unlockedAt50.copy(state = state(misses = 2, owedLock = "unrecognized face"))
+        val waiting = lost(owing, buds, at = 53_000).session
+        val early = waitOver(waiting, now = 59_990)
+        assertEquals(GuardPolicy.EarphoneStep(waiting, timer = GuardPolicy.EarphoneTimer(inMs = 10, unlockedAtMs = 50_000)), early)
+        // Also when only a millisecond is left.
+        val lastMoment = waitOver(early.session, now = 59_999)
+        assertEquals(GuardPolicy.EarphoneStep(waiting, timer = GuardPolicy.EarphoneTimer(inMs = 1, unlockedAtMs = 50_000)), lastMoment)
+        assertEquals("Buds disconnected", waitOver(lastMoment.session, now = 60_000).lock)
+    }
+
+    @Test
+    fun `a pause leaves a waiting earphone lock in place`() {
+        val waiting = lost(unlockedAt50, buds, at = 53_000).session
+        for (pause in listOf(appCamera, wifi)) {
+            val paused = GuardPolicy.pauseIs(waiting, pause, nowMs = 55_000, intervalMs = interval).session
+            assertEquals("$pause", waiting.earphoneWait, paused.earphoneWait)
+            val again = GuardPolicy.pauseIs(paused, pause, nowMs = 56_000, intervalMs = interval).session
+            assertEquals("$pause", waiting.earphoneWait, again.earphoneWait)
+            val resumed = GuardPolicy.pauseIs(again, null, nowMs = 57_000, intervalMs = interval).session
+            assertEquals("$pause", waiting.earphoneWait, resumed.earphoneWait)
+            assertEquals("$pause", "Buds disconnected", waitOver(resumed).lock)
+        }
+    }
+
+    @Test
+    fun `two pairs lost at the same moment are one lock that names both`() {
+        assertEquals("Buds and Pods disconnected", lost(began, buds + pods, at = 60_000).lock)
+        val step = lost(unlockedAt50, buds + pods, at = 53_000)
+        assertEquals("Will lock (Buds and Pods disconnected) in 7 s: the phone was unlocked just now", step.log)
+        assertEquals("the first is back, the second is not", "Pods disconnected", waitOver(step.session, connected = setOf("AA:01")).lock)
+    }
+
+    @Test
+    fun `the earphone lock that waited happens when nothing has changed`() {
+        val waiting = lost(unlockedAt50, buds, at = 53_500).session
+        val step = waitOver(waiting, connected = setOf("BB:02"))
+        assertEquals(GuardPolicy.EarphoneStep(unlockedAt50, lock = "Buds disconnected"), step)
+    }
+
+    @Test
+    fun `the earphone lock that waited is called off for each reason, and says which`() {
+        val waiting = lost(unlockedAt50, buds, at = 53_500).session
+        fun said(step: GuardPolicy.EarphoneStep): String? {
+            assertNull(step.lock)
+            assertNull(step.timer)
+            assertNull("the wait is over either way", step.session.earphoneWait)
+            return step.log
+        }
+        assertEquals("Did not lock (Buds disconnected): the setting was switched off", said(waitOver(waiting, settingOn = false)))
+        assertEquals("Did not lock (Buds disconnected): on trusted Wi-Fi", said(waitOver(waiting, onTrustedWifi = true)))
+        assertEquals("Did not lock (Buds disconnected): the phone is locked already", said(waitOver(waiting, lockedAlready = true)))
+        assertEquals("Did not lock (Buds disconnected): they are connected again", said(waitOver(waiting, connected = setOf("AA:01"))))
+    }
+
+    @Test
+    fun `an unlock ends an earphone wait, and the log says so`() {
+        val waiting = lost(unlockedAt50, buds, at = 53_000).session
+        val turn = back(waiting, UnlockTracker.Return.Unlocked, now = 56_000)
+        assertNull(turn.session.earphoneWait)
+        assertEquals("Did not lock (Buds disconnected): the phone was unlocked again since", turn.log.last())
+        // Its timer runs out inside the new unlock's ten seconds, and finds nothing to do.
+        assertEquals(GuardPolicy.EarphoneStep(turn.session), waitOver(turn.session))
+    }
+
+    @Test
+    fun `a return with no unlock leaves an earphone wait alone`() {
+        val waiting = lost(unlockedAt50, buds, at = 53_000).session
+        val turn = back(waiting, UnlockTracker.Return.ShortBreak, now = 56_000)
+        assertEquals(waiting.earphoneWait, turn.session.earphoneWait)
+        assertEquals(1, turn.log.size)
+        assertEquals("Buds disconnected", waitOver(turn.session).lock)
+    }
+
+    @Test
+    fun `earphones lost after a new unlock get a wait and a timer of their own`() {
+        val first = lost(unlockedAt50, buds, at = 53_000).session
+        val unlockedAgain = back(first, UnlockTracker.Return.Unlocked, now = 56_000).session
+        val second = lost(unlockedAgain, buds, at = 58_500)
+        assertEquals(GuardPolicy.EarphoneTimer(inMs = 7_500, unlockedAtMs = 56_000), second.timer)
+        // The first timer runs out at 60 s, inside the new ten seconds. It must not settle the new wait.
+        assertEquals(GuardPolicy.EarphoneStep(second.session), waitOver(second.session, unlockedAtMs = 50_000))
+        assertEquals("Buds disconnected", waitOver(second.session, unlockedAtMs = 56_000).lock)
+    }
+
+    @Test
+    fun `earphones lost when locks may happen lock at once, also while an older lock still waits`() {
+        // The timer of the first wait stood still while the phone slept.
+        val waiting = lost(unlockedAt50, buds, at = 53_000).session
+        val step = lost(waiting, pods, at = 1_000_000)
+        assertEquals("Pods disconnected", step.lock)
+        assertNull(step.timer)
+        assertNull("this lock settles the one that waited", step.session.earphoneWait)
+        assertEquals("so its timer finds nothing to do", GuardPolicy.EarphoneStep(step.session), waitOver(step.session))
+    }
+
+    @Test
+    fun `only one lock waits, and it remembers every pair that was lost`() {
+        val one = lost(unlockedAt50, buds, at = 53_000).session
+        val second = lost(one, pods, at = 56_000)
+        assertNull(second.lock)
+        assertNull("no second timer", second.timer)
+        assertEquals("Earphones lost (Pods disconnected): a lock for earphones is waiting already", second.log)
+
+        // The first pair is back when the time is over. The second is still gone, so it locks.
+        assertEquals("Pods disconnected", waitOver(second.session, connected = setOf("AA:01")).lock)
+        assertEquals("Buds and Pods disconnected", waitOver(second.session).lock)
+        assertEquals(
+            "Did not lock (Buds and Pods disconnected): they are connected again",
+            waitOver(second.session, connected = setOf("AA:01", "BB:02")).log,
+        )
+    }
+
+    @Test
+    fun `a lock for earphones settles a lock that a check had put off`() {
+        val owing = unlockedAt50.copy(state = unlockedAt50.state.copy(owedLock = "unrecognized face"))
+        assertNull("locked at once", lost(owing, buds, at = 60_000).session.state.owedLock)
+        val waiting = lost(owing, buds, at = 53_000).session
+        assertEquals("still owed while the earphone lock waits", "unrecognized face", waiting.state.owedLock)
+        assertNull("locked when the wait is over", waitOver(waiting).session.state.owedLock)
+        val calledOff = waitOver(waiting, connected = setOf("AA:01"))
+        assertEquals("but still owed when the earphone lock is called off", "unrecognized face", calledOff.session.state.owedLock)
+    }
+
+    @Test
+    fun `earphones that report no address never count as connected again`() {
+        val waiting = lost(unlockedAt50, mapOf("" to "Buds"), at = 53_000).session
+        assertEquals("Buds disconnected", waitOver(waiting, connected = setOf("")).lock)
+    }
+
+    @Test
+    fun `asked with nothing waiting, the earphone wait does nothing`() {
+        assertEquals(GuardPolicy.EarphoneStep(unlockedAt50), waitOver(unlockedAt50))
     }
 }

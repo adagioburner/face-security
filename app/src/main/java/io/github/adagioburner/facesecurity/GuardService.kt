@@ -16,6 +16,7 @@ import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -46,7 +47,7 @@ class GuardService : LifecycleService() {
 
     /**
      * What the loop remembers. [GuardPolicy] decides every change to it. Read and written on the
-     * main thread only.
+     * main thread only: by the loop, and by the earphone callbacks while the loop waits.
      */
     private lateinit var session: GuardPolicy.Session
 
@@ -100,11 +101,8 @@ class GuardService : LifecycleService() {
             },
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
-        earphones = EarphoneWatch(this) { name ->
-            // Also paused on trusted Wi-Fi, where taking earphones off is normal.
-            if (prefs.lockOnEarphonesLost && isUnlockedAndOn() && !TrustedWifi.onTrusted(this)) {
-                lock("$name disconnected")
-            }
+        earphones = EarphoneWatch(this, ::now) { lost, lostAtMs ->
+            if (earphoneLockApplies()) earphoneStep(GuardPolicy.earphonesLost(session, lost, lostAtMs, now()))
             settingsChanged()
         }.also { it.start() }
         Stats.update { it.copy(running = true) }
@@ -143,6 +141,9 @@ class GuardService : LifecycleService() {
         getSystemService(PowerManager::class.java).isInteractive && !getSystemService(KeyguardManager::class.java).isKeyguardLocked
 
     private fun now() = SystemClock.elapsedRealtime()
+
+    /** Earphones lock only while the phone is in use, and not on trusted Wi-Fi, where taking them off is normal. */
+    private fun earphoneLockApplies() = prefs.lockOnEarphonesLost && isUnlockedAndOn() && !TrustedWifi.onTrusted(this)
 
     /**
      * Waits until the phone is in use again. Returns what happened while it was not, and the
@@ -219,7 +220,7 @@ class GuardService : LifecycleService() {
 
             // Very dark, by the light sensor: leave the camera off to save battery.
             val lux = AmbientLight.readLux(this)
-            if (GuardPolicy.skipCameraInDark(prefs.skipInDark, lux, session.state.prevLight)) {
+            if (GuardPolicy.skipCameraInDark(prefs.skipInDark, lux, session.state)) {
                 Stats.update { it.copy(skipped = it.skipped + 1) }
                 Stats.log("Skipped camera (dark, %.0f lux)".format(lux))
                 session = session.copy(state = GuardPolicy.afterDarkSkip(session.state, now(), n))
@@ -235,7 +236,7 @@ class GuardService : LifecycleService() {
                 noFaceToLock = prefs.noFaceToLock,
                 lockOnSuddenDark = prefs.lockOnSuddenDark,
             )
-            val step = GuardPolicy.afterCheck(session.state, outcome, lastLight, settings, now())
+            val step = GuardPolicy.afterCheck(session, outcome, lastLight, settings, now())
             session = session.copy(state = step.state)
             Stats.update {
                 val counted = when (step.counter) {
@@ -267,12 +268,37 @@ class GuardService : LifecycleService() {
 
     private fun phase(p: String) = Stats.update { it.copy(phase = p) }
 
-    private fun lock(why: String) {
-        // Safety net against lock loops: whoever just unlocked knew the PIN, so give them a moment.
-        if (GuardPolicy.graceLeftMs(session, now()) > 0) {
-            Stats.log("Would lock ($why), but the phone was unlocked just now; skipping")
-            return
+    /**
+     * Does what [GuardPolicy] decided about earphones that disconnected: locks now, or comes back
+     * when the time after the unlock is over.
+     */
+    private fun earphoneStep(step: GuardPolicy.EarphoneStep) {
+        session = step.session
+        step.log?.let { Stats.log(it) }
+        step.lock?.let { lock(it) }
+        val timer = step.timer ?: return
+        lifecycleScope.launch {
+            // This timer stands still while the phone sleeps, and runs on when it wakes.
+            delay(timer.inMs)
+            earphoneStep(
+                GuardPolicy.earphoneWaitOver(
+                    session,
+                    unlockedAtMs = timer.unlockedAtMs,
+                    nowMs = now(),
+                    settingOn = prefs.lockOnEarphonesLost,
+                    onTrustedWifi = TrustedWifi.onTrusted(this@GuardService),
+                    lockedAlready = device().credentialsRequired,
+                    connected = earphones?.connectedAddresses() ?: emptySet(),
+                ),
+            )
         }
+    }
+
+    /**
+     * Locks at once. Whether the time after an unlock allows it is settled before: by
+     * [GuardPolicy.afterCheck] for the checks and by [GuardPolicy.earphonesLost] for the earphones.
+     */
+    private fun lock(why: String) {
         Stats.update { it.copy(locks = it.locks + 1) }
         if (LockAdmin.lockNow(this)) {
             Stats.log("Locked: $why")

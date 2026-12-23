@@ -41,6 +41,18 @@ internal object GuardPolicy {
     /** How soon a check comes when there is a reason to look early, like a changed setting. */
     const val RESUME_CHECK_MS = 3000L
 
+    /**
+     * While a lock is put off, a check comes when the time after the unlock ends, if none is due
+     * before. But no sooner than this after the last one.
+     */
+    const val PUT_OFF_MIN_MS = 1000L
+
+    /** Added to the log line of a check whose lock fell into the time after an unlock. */
+    const val PUT_OFF = ", lock put off: the phone was unlocked just now"
+
+    /** Added to the log line of a check that locks only because an earlier lock was put off. */
+    const val OWED = ", locking: a lock was put off and you were not seen since"
+
     /** The owner's settings that the rules depend on. */
     data class Settings(
         val intervalMs: Long,
@@ -62,6 +74,12 @@ internal object GuardPolicy {
          * start, or since the screen was off for a long time, or if that check had no picture.
          */
         val prevLight: Float? = null,
+        /**
+         * Why the phone is to be locked once the time after an unlock is over, or null. A lock that
+         * falls into that time is put off, not dropped. A check that sees the owner cancels it,
+         * and so does a fresh start: a real unlock, or a pause.
+         */
+        val owedLock: String? = null,
         /** The wait that was chosen last. A row of matches stretches it. */
         val delayMs: Long,
         /**
@@ -80,6 +98,17 @@ internal object GuardPolicy {
     )
 
     /**
+     * Earphones that were lost in the time after an unlock. Their lock waits for that time to end.
+     *
+     * @param unlockedAtMs the unlock whose time is waited out. It also tells this wait from a later one.
+     * @param lost the address and the name of each pair that was lost.
+     */
+    data class EarphoneWait(val unlockedAtMs: Long, val lost: Map<String, String>)
+
+    /** Call [earphoneWaitOver] in [inMs], for the wait that belongs to the unlock at [unlockedAtMs]. */
+    data class EarphoneTimer(val inMs: Long, val unlockedAtMs: Long)
+
+    /**
      * Everything the guard's loop remembers from one pass to the next. A fresh start replaces
      * [state]. The rest outlives it.
      */
@@ -91,10 +120,22 @@ internal object GuardPolicy {
         val pause: Pause? = null,
         /** During this pause the phone went out of use and came back with no unlock. */
         val awayWhilePaused: Boolean = false,
+        /** A lock for lost earphones that waits for the time after the last unlock to end. The next unlock ends the wait. */
+        val earphoneWait: EarphoneWait? = null,
     )
 
     /** The session after something happened, and the lines for the activity log. */
     data class Turn(val session: Session, val log: List<String> = emptyList())
+
+    /** What to do about earphones that disconnected. */
+    data class EarphoneStep(
+        val session: Session,
+        val log: String? = null,
+        /** Why the phone must be locked now, or null. */
+        val lock: String? = null,
+        /** A timer to start, or null. */
+        val timer: EarphoneTimer? = null,
+    )
 
     enum class Counter { Matches, Misses, NoFace, Skipped }
 
@@ -119,10 +160,11 @@ internal object GuardPolicy {
      * Whether to leave the camera off because the light sensor says it is very dark (for example
      * reading in bed at night): the camera couldn't judge a face anyway. Not when the previous
      * check was in normal light, because a sudden drop into darkness (pocket, purse) must still be
-     * checked and can lock.
+     * checked and can lock. And not while a lock is owed, because only a look can settle that.
      */
-    fun skipCameraInDark(enabled: Boolean, lux: Float?, prevLight: Float?): Boolean =
-        enabled && lux != null && lux < DARK_LUX && (prevLight == null || prevLight < LIGHT_NORMAL)
+    fun skipCameraInDark(enabled: Boolean, lux: Float?, state: State): Boolean =
+        enabled && lux != null && lux < DARK_LUX && state.owedLock == null &&
+            (state.prevLight == null || state.prevLight < LIGHT_NORMAL)
 
     /** A fresh start: nothing counted, nothing seen, and the first check [waitMs] from now. */
     fun start(nowMs: Long, waitMs: Long): State = State(delayMs = waitMs, dueAtMs = nowMs + waitMs)
@@ -171,8 +213,12 @@ internal object GuardPolicy {
         val seen = "${verdict.evidence}, away ${verdict.awayMs / 1000} s (noticed by $noticedBy)"
         return if (verdict.back == UnlockTracker.Return.Unlocked) {
             Turn(
-                session.copy(state = state, unlockedAtMs = nowMs, awayWhilePaused = false),
-                listOf("Unlocked: $seen"),
+                session.copy(state = state, unlockedAtMs = nowMs, awayWhilePaused = false, earphoneWait = null),
+                listOfNotNull(
+                    "Unlocked: $seen",
+                    droppedLock(session.state, "the phone was unlocked"),
+                    session.earphoneWait?.let { notLocked(it, "the phone was unlocked again since") },
+                ),
             )
         } else {
             // Nobody proved who they are, so whoever is there now may not be whoever paused the checks.
@@ -203,9 +249,16 @@ internal object GuardPolicy {
             }
             s = s.copy(pause = pause, awayWhilePaused = false)
         }
-        if (pause != null) s = s.copy(state = start(nowMs, intervalMs))
+        if (pause != null) {
+            droppedLock(s.state, "checks are paused")?.let { log += it }
+            s = s.copy(state = start(nowMs, intervalMs))
+        }
         return Turn(s, log)
     }
+
+    /** The log line for a fresh start that drops a lock that was put off, or null if none was. */
+    private fun droppedLock(state: State, why: String): String? =
+        state.owedLock?.let { "The lock that was put off ($it) is dropped: $why" }
 
     /** How much of the time after an unlock is left, [sinceUnlockMs] after it. 0 when a lock may happen. */
     fun graceLeftMs(sinceUnlockMs: Long): Long = (UNLOCK_GRACE_MS - sinceUnlockMs).coerceIn(0, UNLOCK_GRACE_MS)
@@ -213,16 +266,144 @@ internal object GuardPolicy {
     /** How much is left of the time after the session's last unlock. */
     fun graceLeftMs(session: Session, nowMs: Long): Long = session.unlockedAtMs?.let { graceLeftMs(nowMs - it) } ?: 0
 
+    /** [afterCheck] for a session, which knows when the phone was last unlocked. */
+    fun afterCheck(session: Session, outcome: CheckOutcome, light: Float?, settings: Settings, nowMs: Long): Step =
+        afterCheck(session.state, outcome, light, settings, nowMs, graceLeftMs(session, nowMs))
+
+    /**
+     * Bluetooth earphones disconnected while the phone is in use and the earphone lock applies.
+     * Outside the time after an unlock the phone is locked at once. Inside it the lock waits for
+     * that time to end, and [earphoneWaitOver] then says whether it still happens.
+     *
+     * @param lost the address and the name of each pair that was lost.
+     * @param lostAtMs when they went. That is a little before now, because a loss is only
+     *   reported once it has lasted a moment.
+     */
+    fun earphonesLost(session: Session, lost: Map<String, String>, lostAtMs: Long, nowMs: Long): EarphoneStep {
+        val why = disconnected(lost.values)
+        val unlockedAt = session.unlockedAtMs
+        val left = graceLeftMs(session, nowMs)
+        val waiting = session.earphoneWait
+        return when {
+            // They went before the last unlock the guard knows of, and whoever unlocked the
+            // phone proved who they are. An unlock ends a waiting earphone lock for the same reason.
+            unlockedAt != null && lostAtMs < unlockedAt -> EarphoneStep(
+                session,
+                log = "Did not lock ($why): that was before the phone was unlocked",
+            )
+            // Locks may happen. This comes before the next case: a lock that still waits, because
+            // its timer stood still while the phone slept, must not hold this one up.
+            unlockedAt == null || left == 0L -> EarphoneStep(lockedForEarphones(session), lock = why)
+            // One lock waits for all of them.
+            waiting != null -> EarphoneStep(
+                session.copy(earphoneWait = waiting.copy(lost = waiting.lost + lost)),
+                log = "Earphones lost ($why): a lock for earphones is waiting already",
+            )
+            else -> EarphoneStep(
+                session.copy(earphoneWait = EarphoneWait(unlockedAt, lost)),
+                log = "Will lock ($why) in ${(left + 999) / 1000} s: the phone was unlocked just now",
+                timer = EarphoneTimer(left, unlockedAt),
+            )
+        }
+    }
+
+    /**
+     * The timer of the earphone wait for the unlock at [unlockedAtMs] has run out. The phone is
+     * locked now unless something has changed, and the log says what. If the time after that
+     * unlock is not over yet, nothing happens and the answer holds a timer for the rest of it.
+     *
+     * @param lockedAlready the phone is locked and asks for the PIN or a fingerprint. A screen that
+     *   is merely off does not count: Android may be keeping the phone unlocked behind it.
+     * @param connected the addresses of the Bluetooth earphones that are connected now.
+     */
+    fun earphoneWaitOver(
+        session: Session,
+        unlockedAtMs: Long,
+        nowMs: Long,
+        settingOn: Boolean,
+        onTrustedWifi: Boolean,
+        lockedAlready: Boolean,
+        connected: Set<String>,
+    ): EarphoneStep {
+        // Nothing to do if that wait is gone: a lock or an unlock ended it. A wait that began
+        // after a later unlock has a timer of its own.
+        val waiting = session.earphoneWait?.takeIf { it.unlockedAtMs == unlockedAtMs } ?: return EarphoneStep(session)
+        // No lock inside the time after the unlock, whatever the timer did: if it ran out early,
+        // wait for the rest.
+        val left = graceLeftMs(nowMs - unlockedAtMs)
+        if (left > 0) return EarphoneStep(session, timer = EarphoneTimer(left, unlockedAtMs))
+        // Earphones that report no address cannot be told apart, so they never count as back.
+        val missing = waiting.lost.filterKeys { it.isEmpty() || it !in connected }.values
+        val calledOff = when {
+            lockedAlready -> "the phone is locked already"
+            !settingOn -> "the setting was switched off"
+            onTrustedWifi -> "on trusted Wi-Fi"
+            missing.isEmpty() -> "they are connected again"
+            else -> null
+        }
+        return if (calledOff == null) {
+            EarphoneStep(lockedForEarphones(session), lock = disconnected(missing))
+        } else {
+            EarphoneStep(session.copy(earphoneWait = null), log = notLocked(waiting, calledOff))
+        }
+    }
+
+    private fun disconnected(names: Collection<String>) = names.joinToString(" and ") + " disconnected"
+
+    /** The log line for an earphone lock that waited and does not happen. */
+    private fun notLocked(waiting: EarphoneWait, why: String) = "Did not lock (${disconnected(waiting.lost.values)}): $why"
+
+    /**
+     * The session once the phone is locked for lost earphones. No earphone lock waits any more.
+     * And no lock is owed after a check: the phone is locked, and a second lock a moment later
+     * would only darken the screen under the owner's fingers.
+     */
+    private fun lockedForEarphones(session: Session) =
+        session.copy(earphoneWait = null, state = session.state.copy(owedLock = null))
+
     /**
      * The step after a check that found [outcome] in a picture of brightness [light] (null if no
-     * picture was looked at). The next check is due when its wait is over, counted from [nowMs].
+     * picture was looked at).
+     *
+     * @param graceLeftMs how much is left of the time after an unlock in which the app locks
+     *   nothing ([graceLeftMs]). A lock that is due in that time is put off: it stays owed, and
+     *   the first check after that time locks unless it sees the owner. Until then checks go on
+     *   as usual, with one when the time ends if none is due before.
      */
-    fun afterCheck(state: State, outcome: CheckOutcome, light: Float?, settings: Settings, nowMs: Long): Step {
-        val step = usualStep(state, outcome, light, settings)
+    fun afterCheck(state: State, outcome: CheckOutcome, light: Float?, settings: Settings, nowMs: Long, graceLeftMs: Long): Step {
+        val usual = usualStep(state, outcome, light, settings)
+        // A lock that was put off is still owed unless this check saw the owner. A check that
+        // could not look settles nothing either way, and neither does one that ended without a
+        // picture, which is a failure and not an empty room.
+        val looked = outcome is CheckOutcome.Mismatch || (outcome is CheckOutcome.NoFace && light != null)
+        val owed = usual.lock ?: state.owedLock.takeIf { looked }
+        // With a lock owed, the next check does not wait past the end of the time after the unlock.
+        // It is never later than the check the usual rules would run, so putting a lock off does
+        // not make it come later than it used to.
+        fun byTheEnd(waitMs: Long) = if (graceLeftMs > 0) minOf(waitMs, maxOf(graceLeftMs, PUT_OFF_MIN_MS)) else waitMs
+        val step = when {
+            outcome is CheckOutcome.Match -> usual.copy(state = usual.state.copy(owedLock = null))
+            owed == null ->
+                if (state.owedLock == null) usual
+                else usual.copy(state = usual.state.copy(delayMs = byTheEnd(minOf(usual.state.delayMs, settings.retryMs))))
+            graceLeftMs > 0 -> usual.copy(
+                state = usual.state.copy(owedLock = owed, delayMs = byTheEnd(usual.state.delayMs)),
+                log = usual.log + PUT_OFF,
+                lock = null,
+            )
+            // Locks may happen. One that is due now goes ahead as usual.
+            usual.lock != null -> usual.copy(state = usual.state.copy(owedLock = null))
+            // Otherwise this check, which did not see the owner, pays the lock that was put off.
+            else -> usual.copy(
+                state = usual.state.copy(misses = 0, noFaces = 0, owedLock = null),
+                log = usual.log + OWED,
+                lock = owed,
+            )
+        }
         return step.copy(state = step.state.copy(dueAtMs = nowMs + step.state.delayMs))
     }
 
-    /** What [outcome] means for the counts, the wait and the lock. */
+    /** The rules without the time after an unlock: what [outcome] means for the counts, the wait and the lock. */
     private fun usualStep(state: State, outcome: CheckOutcome, light: Float?, settings: Settings): Step {
         val n = settings.intervalMs
         if (outcome is CheckOutcome.Interrupted) {

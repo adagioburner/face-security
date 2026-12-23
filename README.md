@@ -25,6 +25,8 @@ won't expect.
   came back on, none of that happens: the counts are kept, the next check comes within 3
   seconds, and the screen going off and on does not push it back. The last light level is kept
   too, unless the screen was off for a minute or more.
+  A lock that falls into the 10 seconds after an unlock is put off: the first check after them
+  locks unless it sees you.
 - **No face in view** doesn't count as a miss. Optionally (off by default) it locks after
   K checks in a row with no face, ignoring checks in low light (scene below 40/255 or face
   too dark). In dim light the camera raises exposure and waits a moment for it to settle, and every
@@ -38,8 +40,10 @@ won't expect.
   and your face isn't confirmed, it locks immediately (on by default). The log shows the
   light level at each check for tuning.
 - **Earphones:** if Bluetooth earphones disconnect while the phone is unlocked, it locks
-  (on by default, can be switched off). Uses the audio device list, so no Bluetooth
-  permission. A 2-second recheck ignores headsets briefly switching profiles for calls.
+  (on by default, can be switched off). In the 10 seconds after an unlock it waits for them to
+  end, and does not lock if the earphones are connected again by then. Uses the audio device
+  list, so no Bluetooth permission. A 2-second recheck ignores headsets briefly switching
+  profiles for calls.
 - **Opening the app:** with protection on, opening the app locks the phone first, so only
   someone who can unlock it can change settings or turn protection off. After you leave the
   app for more than 30 s, it locks again on the next open.

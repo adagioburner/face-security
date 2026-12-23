@@ -110,14 +110,51 @@ class GuardJourneyTest {
         /** A check at [at] that sees [outcome]. Returns why the phone is locked now, or null. */
         fun check(at: Long, outcome: CheckOutcome, light: Float? = 120f): String? {
             assertTrue("the check at $at is due", session.state.dueAtMs <= at)
-            val step = GuardPolicy.afterCheck(session.state, outcome, light, settings, at)
+            val step = GuardPolicy.afterCheck(session, outcome, light, settings, at)
             session = session.copy(state = step.state)
             log += step.log
-            // As in the service: a lock in the time after an unlock does not happen.
-            if (step.lock == null || GuardPolicy.graceLeftMs(session, at) > 0) return null
-            tracker.lockedByApp(at)
+            if (step.lock != null) tracker.lockedByApp(at)
             return step.lock
         }
+
+        // Earphones: begin
+
+        /** The timers of earphone waits that have not run out yet: when each does, and whose unlock it belongs to. */
+        private val earphoneTimers = mutableListOf<Pair<Long, Long>>()
+
+        /** When the next earphone timer runs out. */
+        val nextEarphoneTimerAt get() = earphoneTimers.minOf { it.first }
+
+        /** Earphones that disconnected two seconds ago are reported at [at]. Returns why the phone is locked at once, or null. */
+        fun earphonesLost(at: Long, lost: Map<String, String>): String? =
+            carryOut(GuardPolicy.earphonesLost(session, lost, lostAtMs = at - 2_000, nowMs = at), at)
+
+        /** The next earphone timer runs out. Returns why the phone is locked then, or null. */
+        fun earphoneTimerRunsOut(connected: Set<String> = emptySet()): String? {
+            val timer = earphoneTimers.minBy { it.first }
+            earphoneTimers -= timer
+            val (at, unlockedAt) = timer
+            val step = GuardPolicy.earphoneWaitOver(
+                session,
+                unlockedAtMs = unlockedAt,
+                nowMs = at,
+                settingOn = true,
+                onTrustedWifi = false,
+                lockedAlready = phone.asksForPin(at),
+                connected = connected,
+            )
+            return carryOut(step, at)
+        }
+
+        private fun carryOut(step: GuardPolicy.EarphoneStep, at: Long): String? {
+            session = step.session
+            step.log?.let { log += it }
+            step.timer?.let { earphoneTimers += (at + it.inMs) to it.unlockedAtMs }
+            if (step.lock != null) tracker.lockedByApp(at)
+            return step.lock
+        }
+
+        // Earphones: end
     }
 
     @Test
@@ -286,6 +323,60 @@ class GuardJourneyTest {
         assertEquals(36_000L, at)
         assertEquals(GuardPolicy.start(36_000, interval), guard.session.state)
         assertNull("the owner is seen at the first check", guard.check(66_000, owner))
+    }
+
+    @Test
+    fun `a lock that comes due right after an unlock happens when the ten seconds are over`() {
+        val phone = Phone()
+        val guard = Guard(phone)
+        phone.screenOff(20_000)
+        phone.lockScreenUp(20_050, asksForPin = true)
+        phone.screenOn(40_000)
+        phone.lockScreenGone(42_000)
+        val (verdict, unlockedAt) = guard.waitUntilInUse(20_000)
+        assertEquals(Return.Unlocked, verdict.back)
+
+        // A changed setting brings a check forward into the ten seconds, and it sees a stranger twice.
+        guard.session = guard.session.copy(state = GuardPolicy.checkSoon(guard.session.state, unlockedAt + 500))
+        assertNull(guard.check(unlockedAt + 3_500, stranger))
+        assertNull("inside the ten seconds", guard.check(unlockedAt + 8_500, stranger))
+        assertEquals("unrecognized face", guard.session.state.owedLock)
+        assertEquals("the next check comes when they end", unlockedAt + 10_000, guard.session.state.dueAtMs)
+
+        // Off and on in between changes nothing: no unlock, so the lock is still owed.
+        phone.screenOff(unlockedAt + 9_000)
+        phone.screenOn(unlockedAt + 9_300)
+        assertEquals(Return.ShortBreak, guard.waitUntilInUse(unlockedAt + 9_000).first.back)
+        assertEquals("unrecognized face", guard.check(unlockedAt + 10_000, CheckOutcome.NoFace("no face")))
+    }
+
+    @Test
+    fun `earphones lost right after an unlock lock the phone when the ten seconds are over, counted from the last unlock`() {
+        val buds = mapOf("AA:01" to "Buds")
+        val phone = Phone()
+        val guard = Guard(phone)
+        phone.screenOff(20_000)
+        phone.lockScreenUp(20_050, asksForPin = true)
+        phone.screenOn(40_000)
+        phone.lockScreenGone(42_000)
+        val (_, first) = guard.waitUntilInUse(20_000)
+        assertNull("inside the ten seconds", guard.earphonesLost(first + 3_000, buds))
+
+        // The phone is locked and unlocked again, and the earphones, back meanwhile, drop once more.
+        phone.screenOff(first + 4_000)
+        phone.lockScreenUp(first + 4_050, asksForPin = true)
+        phone.screenOn(first + 5_000)
+        phone.lockScreenGone(first + 6_000)
+        val (verdict, second) = guard.waitUntilInUse(first + 4_000)
+        assertEquals(Return.Unlocked, verdict.back)
+        assertEquals("Did not lock (Buds disconnected): the phone was unlocked again since", guard.log.last())
+        assertNull("inside the new ten seconds", guard.earphonesLost(second + 2_500, buds))
+
+        assertEquals("the first timer is next", first + 10_000, guard.nextEarphoneTimerAt)
+        assertTrue("after the second loss, and inside the new ten seconds", second + 2_500 < first + 10_000 && first + 10_000 < second + 10_000)
+        assertNull("it does nothing", guard.earphoneTimerRunsOut())
+        assertEquals("the second runs out ten seconds after the last unlock", second + 10_000, guard.nextEarphoneTimerAt)
+        assertEquals("and locks", "Buds disconnected", guard.earphoneTimerRunsOut())
     }
 
     @Test
