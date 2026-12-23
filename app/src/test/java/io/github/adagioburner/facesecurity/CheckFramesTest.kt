@@ -1,0 +1,311 @@
+package io.github.adagioburner.facesecurity
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CheckFramesTest {
+
+    private val frames = CheckFrames(threshold = 0.45f, dimThreshold = 0.30f)
+
+    /** A frame at [t] with a face in it. Returns whether the check has seen enough. */
+    private fun face(t: Long, score: Float, light: Float = 120f, of: CheckFrames = frames): Boolean {
+        assertTrue("the frame at $t is looked at", of.begin(t))
+        of.measured(light)
+        return of.saw(t, CheckFrames.Seen.Face(score))
+    }
+
+    /** A frame at [t] with no face that can be judged. Returns whether the check has seen enough. */
+    private fun noFace(t: Long, reason: String = "no face", light: Float = 120f): Boolean {
+        assertTrue("the frame at $t is looked at", frames.begin(t))
+        frames.measured(light)
+        return frames.saw(t, CheckFrames.Seen.NoFace(reason))
+    }
+
+    /** A frame at [t] that made the camera change its exposure, as a dim one does. */
+    private fun exposureRaised(t: Long, light: Float = 20f) {
+        assertTrue("the frame at $t is looked at", frames.begin(t))
+        frames.measured(light)
+        frames.exposureChanged(t)
+    }
+
+    // Which frames are looked at
+
+    @Test
+    fun `with no frame at all, the camera was busy or unavailable`() {
+        assertEquals(CheckOutcome.Skipped("camera busy or unavailable"), frames.outcome())
+        assertNull(frames.light)
+    }
+
+    @Test
+    fun `frames during the warm-up are not looked at and not counted`() {
+        assertFalse(frames.begin(0))
+        assertFalse(frames.begin(299))
+        assertEquals(CheckOutcome.Skipped("camera busy or unavailable"), frames.outcome())
+        assertTrue(frames.begin(300))
+    }
+
+    @Test
+    fun `once the check has seen enough, no more frames are looked at`() {
+        assertTrue(face(400, score = 0.60f))
+        assertFalse(frames.begin(500))
+        assertEquals(CheckOutcome.Match(0.60f), frames.outcome())
+    }
+
+    @Test
+    fun `that holds also when three faces or the time ended the check`() {
+        assertFalse(face(400, score = 0.20f))
+        assertFalse(face(500, score = 0.20f))
+        assertTrue(face(600, score = 0.20f))
+        assertFalse(frames.begin(700))
+
+        val byTime = CheckFrames(threshold = 0.45f, dimThreshold = 0.30f)
+        assertTrue(byTime.begin(1_801))
+        assertTrue(byTime.saw(1_801, CheckFrames.Seen.NoFace("no face")))
+        assertFalse(byTime.begin(1_900))
+    }
+
+    @Test
+    fun `a check that has seen enough stays that way, whatever is reported after`() {
+        assertTrue(face(400, score = 0.60f))
+        assertTrue(frames.saw(500, CheckFrames.Seen.NoFace("no face")))
+        assertTrue(frames.saw(600, CheckFrames.Seen.Face(0.10f)))
+        assertFalse(frames.begin(700))
+        assertEquals(CheckOutcome.Match(0.60f), frames.outcome())
+    }
+
+    // A face
+
+    @Test
+    fun `a face that matches ends the check at once`() {
+        assertTrue(face(400, score = 0.60f))
+        assertEquals(CheckOutcome.Match(0.60f), frames.outcome())
+    }
+
+    @Test
+    fun `a score exactly at the strictness matches`() {
+        assertTrue(face(400, score = 0.45f))
+        assertEquals(CheckOutcome.Match(0.45f), frames.outcome())
+    }
+
+    @Test
+    fun `a face that does not match is looked at in two more frames, and the best score counts`() {
+        assertFalse(face(400, score = 0.20f))
+        assertFalse(face(500, score = 0.35f))
+        assertTrue(face(600, score = 0.10f))
+        assertEquals(CheckOutcome.Mismatch(0.35f), frames.outcome())
+    }
+
+    @Test
+    fun `a match in a later frame ends the check, whatever came before`() {
+        assertFalse(face(400, score = 0.20f))
+        assertTrue(face(500, score = 0.50f))
+        assertEquals(CheckOutcome.Match(0.50f), frames.outcome())
+    }
+
+    @Test
+    fun `a match is decided by the score of the frame, not by the best score so far`() {
+        assertFalse(face(400, score = 0.35f, light = 120f))
+        // 0.35 would pass in this dim light, but this frame scored 0.10.
+        assertFalse(face(500, score = 0.10f, light = 20f))
+    }
+
+    @Test
+    fun `frames with no face do not use up the three frames a face gets`() {
+        assertFalse(face(400, score = 0.20f))
+        assertFalse(noFace(500))
+        assertFalse(noFace(600))
+        assertFalse(face(700, score = 0.25f))
+        assertTrue(face(800, score = 0.15f))
+        assertEquals(CheckOutcome.Mismatch(0.25f), frames.outcome())
+    }
+
+    // The time for looking
+
+    @Test
+    fun `a frame that begins exactly at the end of the look is still in time`() {
+        assertFalse(face(400, score = 0.20f))
+        // The look lasts until 1.8 s.
+        assertFalse(face(1_800, score = 0.30f))
+        assertEquals(CheckOutcome.Mismatch(0.30f), frames.outcome())
+    }
+
+    @Test
+    fun `a face in a frame after the time is up ends the check`() {
+        assertFalse(face(400, score = 0.20f))
+        assertTrue(face(1_801, score = 0.30f))
+        assertEquals(CheckOutcome.Mismatch(0.30f), frames.outcome())
+    }
+
+    @Test
+    fun `with no face the check looks until the time is up, and gives the last reason`() {
+        assertFalse(noFace(400, "no face"))
+        assertFalse(noFace(1_000, "face turned away"))
+        assertFalse(noFace(1_800, "no face"))
+        assertTrue(noFace(1_801, "face too small"))
+        assertEquals(CheckOutcome.NoFace("face too small"), frames.outcome())
+    }
+
+    @Test
+    fun `a face seen earlier counts when the last frame shows none`() {
+        assertFalse(face(400, score = 0.20f))
+        assertTrue(noFace(1_801))
+        assertEquals(CheckOutcome.Mismatch(0.20f), frames.outcome())
+    }
+
+    // A check that is asked before it has seen enough, because it ran out of time
+
+    @Test
+    fun `asked early, the check gives the best face it has`() {
+        assertFalse(face(400, score = 0.20f))
+        assertFalse(noFace(500, "face turned away"))
+        assertEquals(CheckOutcome.Mismatch(0.20f), frames.outcome())
+    }
+
+    @Test
+    fun `asked early with no face seen, the check gives the last reason`() {
+        assertFalse(noFace(400, "no face"))
+        assertFalse(noFace(500, "face turned away"))
+        assertEquals(CheckOutcome.NoFace("face turned away"), frames.outcome())
+    }
+
+    @Test
+    fun `as before, asked early the best score is judged by the light of the last frame too`() {
+        assertFalse(face(400, score = 0.35f, light = 120f))
+        assertFalse(noFace(500, light = 20f))
+        assertEquals(CheckOutcome.Match(0.35f), frames.outcome())
+    }
+
+    @Test
+    fun `the guard waits five seconds for a check to see enough`() {
+        assertEquals(5_000L, CheckFrames.GIVE_UP_MS)
+    }
+
+    // Dim light
+
+    @Test
+    fun `a frame that only made the camera raise its exposure counts as looked at, and says nothing else`() {
+        exposureRaised(400, light = 20f)
+        assertEquals(CheckOutcome.Skipped("timeout"), frames.outcome())
+        assertEquals(20f, frames.light)
+    }
+
+    @Test
+    fun `after a change of exposure the camera gets 700 ms to settle`() {
+        exposureRaised(400)
+        assertFalse(frames.begin(1_099))
+        assertTrue(frames.begin(1_100))
+    }
+
+    @Test
+    fun `after a change of exposure the check looks for at least a second once the camera has settled`() {
+        exposureRaised(1_500)
+        // Settled at 2.2 s, so the look lasts until 3.2 s, not 1.8 s.
+        assertFalse(noFace(2_200))
+        assertFalse(noFace(3_200))
+        assertTrue(noFace(3_201))
+    }
+
+    @Test
+    fun `a second change of exposure also gets time to settle and a longer look`() {
+        exposureRaised(400)
+        exposureRaised(1_100, light = 200f)
+        assertFalse(frames.begin(1_799))
+        assertFalse(noFace(1_800))
+        assertFalse(noFace(2_800))
+        assertTrue(noFace(2_801))
+    }
+
+    @Test
+    fun `a change of exposure after the time is up does not end the check, which looks longer`() {
+        assertFalse(noFace(400))
+        exposureRaised(1_900)
+        assertFalse(frames.begin(2_599))
+        assertFalse(noFace(2_600))
+        assertFalse(noFace(3_600))
+        assertTrue(noFace(3_601))
+    }
+
+    @Test
+    fun `a face gets the longer look after a change of exposure as well`() {
+        exposureRaised(400)
+        // The look now lasts until 2.1 s.
+        assertFalse(face(1_900, score = 0.20f))
+        assertFalse(face(2_100, score = 0.20f))
+    }
+
+    @Test
+    fun `faces seen before a change of exposure still count after it`() {
+        assertFalse(face(400, score = 0.40f))
+        assertFalse(face(500, score = 0.20f))
+        exposureRaised(600)
+        // The third frame with a face ends the check, and the best score is from before the change.
+        assertTrue(face(1_300, score = 0.10f))
+        assertEquals(CheckOutcome.Mismatch(0.40f), frames.outcome())
+    }
+
+    @Test
+    fun `the reason for no face from before a change of exposure is kept`() {
+        assertFalse(noFace(400, "face turned away"))
+        exposureRaised(500)
+        assertEquals(CheckOutcome.NoFace("face turned away"), frames.outcome())
+    }
+
+    @Test
+    fun `the light of the last frame counts, also when an earlier one was darker`() {
+        exposureRaised(400, light = 20f)
+        // Brighter once the exposure is raised: the normal strictness applies.
+        assertFalse(face(1_100, score = 0.35f, light = 60f))
+        assertEquals(60f, frames.light)
+        assertEquals(CheckOutcome.Mismatch(0.35f), frames.outcome())
+    }
+
+    @Test
+    fun `a very dim picture is judged by the dim strictness`() {
+        assertTrue(face(400, score = 0.35f, light = 24.9f))
+        assertEquals(CheckOutcome.Match(0.35f), frames.outcome())
+        assertEquals(24.9f, frames.light)
+    }
+
+    @Test
+    fun `a picture at the dim cutoff is judged by the normal strictness`() {
+        assertFalse(face(400, score = 0.35f, light = GuardPolicy.DIM_CUTOFF))
+        assertEquals(CheckOutcome.Mismatch(0.35f), frames.outcome())
+    }
+
+    @Test
+    fun `a dim strictness that is set higher than the normal one is not used`() {
+        val strictDim = CheckFrames(threshold = 0.45f, dimThreshold = 0.60f)
+        assertTrue(face(400, score = 0.50f, light = 20f, of = strictDim))
+        assertEquals(CheckOutcome.Match(0.50f), strictDim.outcome())
+    }
+
+    @Test
+    fun `a face in a frame whose light is not known is judged by the normal strictness`() {
+        assertTrue(frames.begin(400))
+        assertFalse(frames.saw(400, CheckFrames.Seen.Face(0.35f)))
+        assertEquals(CheckOutcome.Mismatch(0.35f), frames.outcome())
+    }
+
+    @Test
+    fun `a frame that could not be measured leaves the light as it was`() {
+        assertFalse(noFace(400, light = 120f))
+        // It failed before its brightness was known.
+        assertTrue(frames.begin(500))
+        assertFalse(frames.saw(500, CheckFrames.Seen.NoFace("error: IllegalStateException: null")))
+        assertEquals(120f, frames.light)
+        assertEquals(CheckOutcome.NoFace("error: IllegalStateException: null"), frames.outcome())
+    }
+
+    // What the service did before the rules were moved here, kept as it was
+
+    @Test
+    fun `as before, the best score is judged by the light of the last frame, not by its own`() {
+        // Finding 7 of the code review. A later pull request changes this.
+        assertFalse(face(400, score = 0.35f, light = 120f))
+        assertTrue(noFace(1_801, light = 20f))
+        assertEquals(CheckOutcome.Match(0.35f), frames.outcome())
+    }
+}

@@ -14,20 +14,15 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Foreground service that, while the screen is on and unlocked, takes a quick look through the
@@ -313,54 +308,37 @@ class GuardService : LifecycleService() {
         val enrolled = store.load()
         if (enrolled.isEmpty()) return CheckOutcome.Skipped("no face enrolled")
 
-        val result = CompletableDeferred<FaceResult?>()
-        val lastNoFace = AtomicReference<FaceResult.NoFace?>(null)
-        val frames = AtomicInteger(0)
-        val light = AtomicReference<Float?>(null)
-        val best = AtomicReference<Pair<FaceResult.Found, Float>?>(null)
-        val found = AtomicInteger(0)
-        val normalThreshold = prefs.threshold
-        val dimThreshold = minOf(prefs.dimThreshold, normalThreshold)
-        // Very dim pictures are grainy and score lower even for you, so they get their own strictness.
-        fun thresholdFor(light: Float?) = if (light != null && light < GuardPolicy.DIM_CUTOFF) dimThreshold else normalThreshold
-        val settleUntil = AtomicLong(0)
-        val lookUntil = AtomicLong(WARMUP_MS + LOOK_MS)
+        // The rules for the frames are in CheckFrames. Here they are only fetched and handed over.
+        val frames = CheckFrames(prefs.threshold, prefs.dimThreshold)
+        val seenEnough = CompletableDeferred<Unit>()
         val analysis: ImageAnalysis = FrameSource.analysis()
         val start = SystemClock.elapsedRealtime()
         analysis.setAnalyzer(worker) { image ->
             val t = SystemClock.elapsedRealtime() - start
-            if (result.isCompleted || t < WARMUP_MS || t < settleUntil.get()) {
+            // Both are needed: only seenEnough knows that the wait below is over or that a
+            // camera screen took the camera.
+            if (seenEnough.isCompleted || !frames.begin(t)) {
                 image.close()
                 return@setAnalyzer
             }
-            frames.incrementAndGet()
             val r = try {
                 val frame = FrameSource.toUprightBitmap(image)
                 val b = FrameSource.brightness(frame)
-                light.set(b)
+                frames.measured(b)
                 if (FrameSource.adjustExposure(b)) {
-                    // Dim: exposure raised. Give the camera time to settle, and look a bit longer.
-                    settleUntil.set(t + SETTLE_MS)
-                    lookUntil.set(maxOf(lookUntil.get(), t + SETTLE_MS + LOOK_AFTER_SETTLE_MS))
+                    // The exposure was changed for this light. This frame says nothing more.
+                    frames.exposureChanged(t)
                     return@setAnalyzer
                 }
                 engine.analyze(frame)
             } catch (e: Throwable) {
                 FaceResult.NoFace("error: ${e.javaClass.simpleName}: ${e.message}")
             }
-            when {
-                r is FaceResult.Found -> {
-                    // Score right away. A match ends the check; otherwise keep looking at a few more
-                    // frames and keep the best score, so one bad frame doesn't count as "not you".
-                    val score = FaceMath.bestScore(r.embedding, enrolled)
-                    val prev = best.get()
-                    if (prev == null || score > prev.second) best.set(r to score)
-                    if (score >= thresholdFor(light.get()) || found.incrementAndGet() >= MAX_FACE_FRAMES) result.complete(best.get()!!.first)
-                    else if (t > lookUntil.get()) result.complete(best.get()!!.first)
-                }
-                t > lookUntil.get() -> result.complete(best.get()?.first ?: r)
-                else -> lastNoFace.set(r as FaceResult.NoFace)
+            val seen = when (r) {
+                is FaceResult.Found -> CheckFrames.Seen.Face(FaceMath.bestScore(r.embedding, enrolled))
+                is FaceResult.NoFace -> CheckFrames.Seen.NoFace(r.reason)
             }
+            if (frames.saw(t, seen)) seenEnough.complete(Unit)
         }
 
         var undisturbed = true
@@ -369,20 +347,11 @@ class GuardService : LifecycleService() {
             // This runs on the main thread, like the app's screens, and nothing suspends between
             // getting the turn and the bind. So a camera screen can't open in between and lose its
             // camera. If one opens later, the check ends at once and lets go of the camera.
-            val turn = handover.beginCheck { result.complete(null) } ?: return CheckOutcome.Interrupted
+            val turn = handover.beginCheck { seenEnough.complete(Unit) } ?: return CheckOutcome.Interrupted
             try {
                 FrameSource.bind(provider, this, analysis)
-                val r = withTimeoutOrNull(WARMUP_MS + LOOK_MS + SETTLE_MS + LOOK_AFTER_SETTLE_MS + 1500) { result.await() }
-                    ?: best.get()?.first ?: lastNoFace.get()
-                when (r) {
-                    is FaceResult.Found -> {
-                        val score = best.get()?.second
-                            ?: withContext(Dispatchers.Default) { FaceMath.bestScore(r.embedding, enrolled) }
-                        if (score >= thresholdFor(light.get())) CheckOutcome.Match(score) else CheckOutcome.Mismatch(score)
-                    }
-                    is FaceResult.NoFace -> CheckOutcome.NoFace(r.reason)
-                    null -> CheckOutcome.Skipped(if (frames.get() == 0) "camera busy or unavailable" else "timeout")
-                }
+                withTimeoutOrNull(CheckFrames.GIVE_UP_MS) { seenEnough.await() }
+                frames.outcome()
             } finally {
                 if (provider.isBound(analysis)) provider.unbind(analysis)
                 undisturbed = handover.endCheck(turn)
@@ -390,12 +359,12 @@ class GuardService : LifecycleService() {
         } catch (e: Exception) {
             CheckOutcome.Skipped("camera error: ${e.javaClass.simpleName}")
         }
-        result.complete(null)
+        seenEnough.complete(Unit)
         analysis.clearAnalyzer()
         if (!undisturbed) return CheckOutcome.Interrupted
         val ms = SystemClock.elapsedRealtime() - start
         Stats.update { it.copy(checks = it.checks + 1, cameraMs = it.cameraMs + ms) }
-        lastLight = light.get()
+        lastLight = frames.light
         return outcome
     }
 
@@ -432,12 +401,6 @@ class GuardService : LifecycleService() {
 
         /** Called by the app, on the main thread, when one of its camera screens opens or the last one closes. */
         fun setAppHasCamera(on: Boolean) = handover.setAppHasCamera(on)
-
-        private const val WARMUP_MS = 300L // let auto-exposure settle
-        private const val LOOK_MS = 1500L
-        private const val SETTLE_MS = 700L // after raising exposure in dim light
-        private const val LOOK_AFTER_SETTLE_MS = 1000L
-        private const val MAX_FACE_FRAMES = 3 // frames with a face to score before deciding "not you"
 
         /** Call only while the app is on screen. */
         fun start(context: Context) {
