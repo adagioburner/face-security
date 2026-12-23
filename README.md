@@ -15,7 +15,10 @@ won't expect.
 - **Matching:** ML Kit finds the face and five landmarks, the face is aligned to 112×112,
   and [MobileFaceNet](https://huggingface.co/qualcomm/MobileFaceNet) (TFLite, Apache-2.0)
   turns it into a 128-number embedding. A face counts as yours when its cosine similarity
-  to any registered sample is at or above the strictness setting.
+  to any registered sample is at or above the strictness setting. In a very dim picture
+  (brightness under 25 of 255) the strictness for dim light applies instead. Each face is
+  judged by the light of its own picture. A check looks at up to three pictures with a face
+  and needs one of them to be recognized.
 - **Checks:** a foreground service opens the front camera at 640×480 for about 2 seconds,
   then closes it. Checks only happen while the screen is on and unlocked.
 - **Timing:** after a match it waits N, growing up to 2×N while you keep matching. After an
@@ -78,6 +81,8 @@ won't expect.
 | Match strictness | 0.45 |
 
 Use **Test recognition** in the app to see your own scores, then set strictness a bit below them.
+It holds each picture to the strictness a check would hold it to, and shows the light and that
+strictness. It shows single pictures, so it can still differ from a check, which takes up to three.
 
 ## Limits you should know about
 

@@ -9,10 +9,12 @@ package io.github.adagioburner.facesecurity
  * to [begin]. The guard asks for the [result] from the main thread, so every function takes the
  * lock.
  *
+ * Each face is judged in the light of its own frame, by [Strictness], as on the Test screen.
+ *
  * @param threshold the score a face needs to count as the owner's.
  * @param dimThreshold the score it needs in a very dim picture. Used only if it is lower than [threshold].
  */
-internal class CheckFrames(private val threshold: Float, dimThreshold: Float) {
+internal class CheckFrames(threshold: Float, dimThreshold: Float) {
 
     /** What one frame showed. */
     sealed interface Seen {
@@ -26,15 +28,22 @@ internal class CheckFrames(private val threshold: Float, dimThreshold: Float) {
         data class Failed(val reason: String) : Seen
     }
 
-    // Very dim pictures are grainy and score lower even for the owner, so they get their own strictness.
-    private val dimThreshold = minOf(dimThreshold, threshold)
+    private val strictness = Strictness(threshold, dimThreshold)
 
     /** Frames looked at so far, also those that only measured the light. */
     private var frames = 0
+
+    /** The brightness of the frame that is being looked at, once it is measured. A face is judged by it. */
+    private var frameLight: Float? = null
+
+    /** The brightness of the last frame that was measured. It goes with the [result]. */
     private var lastLight: Float? = null
 
-    /** The best score of the faces seen so far, or null if no frame showed one. */
-    private var best: Float? = null
+    /** The face that counts as the owner's, or null if no frame showed one. It ends the check. */
+    private var owner: Judged? = null
+
+    /** Of the faces that do not count as the owner's, the one with the best score. */
+    private var best: Judged? = null
     private var faces = 0
     private var lastNoFace: String? = null
     private var lastFailure: String? = null
@@ -51,12 +60,14 @@ internal class CheckFrames(private val threshold: Float, dimThreshold: Float) {
     fun begin(tMs: Long): Boolean {
         if (done || tMs < WARMUP_MS || tMs < settleUntilMs) return false
         frames++
+        frameLight = null
         return true
     }
 
     /** The brightness of the frame, which is measured before anything else is done with it. */
     @Synchronized
     fun measured(brightness: Float) {
+        frameLight = brightness
         lastLight = brightness
     }
 
@@ -76,6 +87,10 @@ internal class CheckFrames(private val threshold: Float, dimThreshold: Float) {
      * A face that matches ends the check at once. Otherwise the check looks at a few more frames
      * and keeps the best score, so one bad frame doesn't count as "not you". The time for looking
      * is not a clock that ends the check: it ends at the first frame that began after that time.
+     *
+     * A face is judged here, in the light of this frame, and that verdict stands: no later frame
+     * changes what the face was held to. A face in a frame that was not measured is held to the
+     * normal strictness, not to the light of a frame before it.
      */
     @Synchronized
     fun saw(tMs: Long, seen: Seen): Boolean {
@@ -84,9 +99,12 @@ internal class CheckFrames(private val threshold: Float, dimThreshold: Float) {
         val timeUp = tMs > lookUntilMs
         when (seen) {
             is Seen.Face -> {
-                if (best.let { it == null || seen.score > it }) best = seen.score
+                val judged = strictness.judge(seen.score, frameLight)
+                if (judged.isOwner) owner = judged
+                // The best score counts. One that is a number counts before one that is not.
+                else if (best.let { it == null || it.score.isNaN() || judged.score > it.score }) best = judged
                 faces++
-                done = seen.score >= thresholdFor(lastLight) || faces >= MAX_FACE_FRAMES || timeUp
+                done = judged.isOwner || faces >= MAX_FACE_FRAMES || timeUp
             }
             is Seen.NoFace -> {
                 lastNoFace = seen.reason
@@ -105,26 +123,27 @@ internal class CheckFrames(private val threshold: Float, dimThreshold: Float) {
      * Asked when the check has seen enough, and also when it ran out of time before that. Both
      * are read in one go, so they cannot come from different moments.
      *
-     * A face that was scored decides. Without one, a frame that failed makes the check a failed
+     * A face that was scored decides: the one that counts as the owner's, or else the best of
+     * the others. Without one, a frame that failed makes the check a failed
      * one, whatever the other frames showed: a face engine that breaks on faces still answers
      * "no face" for the frames without one, and that must not hide the failure. A check that got
      * frames and judged none of them has failed as well, and has no reading to go by.
      */
     @Synchronized
     fun result(): Looked {
-        val score = best
+        val owner = owner
+        val best = best
         val failure = lastFailure
         val reason = lastNoFace
         return when {
-            score != null -> Looked(if (score >= thresholdFor(lastLight)) CheckOutcome.Match(score) else CheckOutcome.Mismatch(score), lastLight)
+            owner != null -> Looked(CheckOutcome.Match(owner.score, owner.veryDim), lastLight)
+            best != null -> Looked(CheckOutcome.Mismatch(best.score, best.veryDim), lastLight)
             failure != null -> Looked(CheckOutcome.Failed(failure), lastLight)
             reason != null -> Looked(CheckOutcome.NoFace(reason), lastLight)
             frames == 0 -> Looked.NO_FRAME
             else -> Looked.NOT_JUDGED
         }
     }
-
-    private fun thresholdFor(light: Float?) = if (light != null && light < GuardPolicy.DIM_CUTOFF) dimThreshold else threshold
 
     companion object {
         /** Frames in this time after the check began are not looked at: auto-exposure is still settling. */

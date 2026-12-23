@@ -361,7 +361,7 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onAddAngle: () -> Unit, o
             "Match strictness in dim light", "%.2f".format(dimThreshold), dimThreshold, 0.15f..0.75f, steps = 11,
         ) { dimThreshold = (it * 20).roundToInt() / 20f; prefs.dimThreshold = dimThreshold }
         Text(
-            "Used when the picture is very dim (light below 25 in the log, marked \"dim\"). Grainy pictures score lower " +
+            "Used for a face in a very dim picture (light below 25). The log marks such a face \"dim\". Grainy pictures score lower " +
                 "even for you, so set this a bit below your dim-light scores. It's never stricter than the normal setting.",
             style = MaterialTheme.typography.bodySmall,
         )

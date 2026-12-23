@@ -2,8 +2,11 @@ package io.github.adagioburner.facesecurity
 
 /** What one look through the camera found. */
 internal sealed interface CheckOutcome {
-    data class Match(val score: Float) : CheckOutcome
-    data class Mismatch(val score: Float) : CheckOutcome
+    /** The owner's face. [veryDim] says that its picture was very dim, so the strictness for dim light applied. */
+    data class Match(val score: Float, val veryDim: Boolean = false) : CheckOutcome
+
+    /** A face that is not the owner's: the best score of the check, and whether that picture was [veryDim]. */
+    data class Mismatch(val score: Float, val veryDim: Boolean = false) : CheckOutcome
 
     /** No face, or a face that couldn't be judged. */
     data class NoFace(val reason: String) : CheckOutcome
@@ -69,7 +72,7 @@ internal object GuardPolicy {
     const val LIGHT_DARK = 25f // brightness considered dark
     const val LIGHT_DROP_RATIO = 2.5f // "sudden darkness" must be at least this many times darker
     const val LIGHT_LOW = 40f // below this, "no face" isn't counted toward the no-face lock
-    const val DIM_CUTOFF = 25f // below this light level, the dim-light strictness applies
+    const val DIM_CUTOFF = 25f // a picture below this light level is very dim: the dim-light strictness applies
     const val DARK_LUX = 3f // ambient light below this: too dark to bother with the camera
 
     /** The reason FaceEngine gives when the face itself is too dark to judge. */
@@ -545,12 +548,14 @@ internal object GuardPolicy {
             )
         }
         val shownLight = light ?: -1f
-        val dim = if (light != null && light < DIM_CUTOFF) ", dim" else ""
+        // Which strictness a face was held to comes with the outcome. The light here is that of
+        // the check's last frame, which need not be the frame the face was in.
+        fun dimLabel(veryDim: Boolean) = if (veryDim) ", dim" else ""
         return when (outcome) {
             is CheckOutcome.Match -> Step(
                 // Each match in a row stretches the wait, up to twice the interval.
                 state = s.copy(misses = 0, noFaces = 0, delayMs = if (s.delayMs < n) n else minOf((s.delayMs * 1.5).toLong(), 2 * n)),
-                log = "You (score %.2f, light %.0f%s)".format(outcome.score, shownLight, dim),
+                log = "You (score %.2f, light %.0f%s)".format(outcome.score, shownLight, dimLabel(outcome.veryDim)),
                 counter = Counter.Matches,
                 score = outcome.score,
             )
@@ -559,7 +564,7 @@ internal object GuardPolicy {
                 val lock = misses >= settings.missesToLock
                 Step(
                     state = s.copy(misses = if (lock) 0 else misses, noFaces = 0, delayMs = settings.retryMs),
-                    log = "Not you (score %.2f, light %.0f%s), %d/%d".format(outcome.score, shownLight, dim, misses, settings.missesToLock),
+                    log = "Not you (score %.2f, light %.0f%s), %d/%d".format(outcome.score, shownLight, dimLabel(outcome.veryDim), misses, settings.missesToLock),
                     counter = Counter.Misses,
                     score = outcome.score,
                     lock = if (lock) "unrecognized face" else null,

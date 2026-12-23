@@ -183,10 +183,10 @@ class CheckFramesTest {
     }
 
     @Test
-    fun `as before, asked early the best score is judged by the light of the last frame too`() {
+    fun `asked early, a face is still held to the light of its own frame`() {
         assertFalse(face(400, score = 0.35f, light = 120f))
         assertFalse(noFace(500, light = 20f))
-        assertEquals(CheckOutcome.Match(0.35f), frames.outcome())
+        assertEquals(Looked(CheckOutcome.Mismatch(0.35f), light = 20f), frames.result())
     }
 
     @Test
@@ -289,7 +289,7 @@ class CheckFramesTest {
     @Test
     fun `a very dim picture is judged by the dim strictness`() {
         assertTrue(face(400, score = 0.35f, light = 24.9f))
-        assertEquals(CheckOutcome.Match(0.35f), frames.outcome())
+        assertEquals(CheckOutcome.Match(0.35f, veryDim = true), frames.outcome())
         assertEquals(24.9f, frames.light)
     }
 
@@ -303,7 +303,10 @@ class CheckFramesTest {
     fun `a dim strictness that is set higher than the normal one is not used`() {
         val strictDim = CheckFrames(threshold = 0.45f, dimThreshold = 0.60f)
         assertTrue(face(400, score = 0.50f, light = 20f, of = strictDim))
-        assertEquals(CheckOutcome.Match(0.50f), strictDim.outcome())
+        // The picture is still a very dim one, and the outcome says so.
+        assertEquals(CheckOutcome.Match(0.50f, veryDim = true), strictDim.outcome())
+        val stricter = CheckFrames(threshold = 0.45f, dimThreshold = 0.60f)
+        assertFalse(face(400, score = 0.44f, light = 20f, of = stricter))
     }
 
     @Test
@@ -360,14 +363,31 @@ class CheckFramesTest {
 
     @Test
     fun `as before, the light is that of the last frame measured, also when that frame only changed the exposure`() {
-        // Not right, and finding 7: a check that judged a frame at 120 goes by the 20 of a later
-        // frame that was not judged. The same holds for a frame that went wrong before it was measured.
+        // Not right: a check that judged a frame at 120 goes by the 20 of a later frame that was
+        // not judged. The same holds for a frame that went wrong before it was measured.
         assertFalse(noFace(400, light = 120f))
         exposureRaised(500, light = 20f)
         assertEquals(Looked(CheckOutcome.NoFace("no face"), light = 20f), frames.result())
         assertTrue(frames.begin(1_300))
         assertFalse(frames.saw(1_300, CheckFrames.Seen.Failed("IllegalStateException: Image is already closed")))
         assertEquals(Looked(CheckOutcome.Failed("IllegalStateException: Image is already closed"), light = 20f), frames.result())
+    }
+
+    @Test
+    fun `a face in a frame that was not measured is not held to the light of a frame before it`() {
+        // 0.35 would pass in the dim light of the frame before, whether that one was judged or only changed the exposure.
+        assertFalse(face(400, score = 0.10f, light = 20f))
+        assertTrue(frames.begin(500))
+        assertFalse(frames.saw(500, CheckFrames.Seen.Face(0.35f)))
+        assertEquals(Looked(CheckOutcome.Mismatch(0.35f), light = 20f), frames.result())
+
+        val afterExposure = CheckFrames(threshold = 0.45f, dimThreshold = 0.30f)
+        assertTrue(afterExposure.begin(400))
+        afterExposure.measured(20f)
+        afterExposure.exposureChanged(400)
+        assertTrue(afterExposure.begin(1_100))
+        assertFalse(afterExposure.saw(1_100, CheckFrames.Seen.Face(0.35f)))
+        assertEquals(Looked(CheckOutcome.Mismatch(0.35f), light = 20f), afterExposure.result())
     }
 
     @Test
@@ -445,13 +465,111 @@ class CheckFramesTest {
         assertEquals(CheckOutcome.Skipped("camera busy or unavailable"), frames.outcome())
     }
 
-    // What the service did before the rules were moved here, kept as it was
+    // Each face is judged in the light of its own frame (finding 7 of the code review)
 
     @Test
-    fun `as before, the best score is judged by the light of the last frame, not by its own`() {
-        // Finding 7 of the code review. A later pull request changes this.
+    fun `a face is judged by the light of its own frame, not by that of the last frame`() {
+        // 0.35 is "not you" in normal light. That the room is very dim a second later does not make it the owner.
         assertFalse(face(400, score = 0.35f, light = 120f))
         assertTrue(noFace(1_801, light = 20f))
-        assertEquals(CheckOutcome.Match(0.35f), frames.outcome())
+        assertEquals(Looked(CheckOutcome.Mismatch(0.35f), light = 20f), frames.result())
+    }
+
+    @Test
+    fun `three faces that each fail in their own light are not you, whatever the light of the last`() {
+        assertFalse(face(400, score = 0.40f, light = 120f))
+        assertFalse(face(500, score = 0.10f, light = 20f))
+        assertTrue(face(600, score = 0.05f, light = 20f))
+        assertEquals(Looked(CheckOutcome.Mismatch(0.40f), light = 20f), frames.result())
+    }
+
+    @Test
+    fun `a face that fails in dim light stays failed when the light comes back`() {
+        assertFalse(face(400, score = 0.25f, light = 20f))
+        assertTrue(noFace(1_801, light = 120f))
+        // The outcome says which strictness the face was held to. The light is that of the last frame.
+        assertEquals(Looked(CheckOutcome.Mismatch(0.25f, veryDim = true), light = 120f), frames.result())
+    }
+
+    @Test
+    fun `a match gives the score of the face that matched, not a better one that did not`() {
+        // 0.40 failed in normal light. 0.32 passed in very dim light, and that is the face that counts.
+        assertFalse(face(400, score = 0.40f, light = 120f))
+        assertTrue(face(500, score = 0.32f, light = 20f))
+        assertEquals(Looked(CheckOutcome.Match(0.32f, veryDim = true), light = 20f), frames.result())
+    }
+
+    @Test
+    fun `of the faces that failed, the best score counts, with the strictness it was held to`() {
+        assertFalse(face(400, score = 0.28f, light = 20f))
+        assertFalse(face(500, score = 0.20f, light = 120f))
+        assertTrue(face(600, score = 0.10f, light = 120f))
+        assertEquals(Looked(CheckOutcome.Mismatch(0.28f, veryDim = true), light = 120f), frames.result())
+    }
+
+    @Test
+    fun `of two faces with the same score that failed, the first counts`() {
+        assertFalse(face(400, score = 0.28f, light = 20f))
+        assertFalse(face(500, score = 0.28f, light = 120f))
+        assertEquals(CheckOutcome.Mismatch(0.28f, veryDim = true), frames.outcome())
+
+        val other = CheckFrames(threshold = 0.45f, dimThreshold = 0.30f)
+        assertFalse(face(400, score = 0.28f, light = 120f, of = other))
+        assertFalse(face(500, score = 0.28f, light = 20f, of = other))
+        assertEquals(CheckOutcome.Mismatch(0.28f, veryDim = false), other.outcome())
+    }
+
+    @Test
+    fun `of the faces that failed the best score counts, not the one nearest to its strictness`() {
+        assertFalse(face(400, score = 0.40f, light = 120f))
+        assertFalse(face(500, score = 0.29f, light = 20f))
+        assertEquals(CheckOutcome.Mismatch(0.40f), frames.outcome())
+    }
+
+    @Test
+    fun `a face that failed is not let through by a very dim frame that only changed the exposure`() {
+        // The camera is covered after the face was seen. The first dark frame only raises the exposure.
+        assertFalse(face(400, score = 0.35f, light = 120f))
+        exposureRaised(500, light = 8f)
+        assertEquals(Looked(CheckOutcome.Mismatch(0.35f), light = 8f), frames.result())
+    }
+
+    @Test
+    fun `nor by a very dim frame that is still being read when the check is asked`() {
+        assertFalse(face(400, score = 0.35f, light = 120f))
+        assertTrue(frames.begin(500))
+        frames.measured(8f)
+        assertEquals(Looked(CheckOutcome.Mismatch(0.35f), light = 8f), frames.result())
+    }
+
+    @Test
+    fun `a face in a frame that was not measured can still be the owner's, by the normal strictness`() {
+        assertFalse(face(400, score = 0.10f, light = 20f))
+        assertTrue(frames.begin(500))
+        assertTrue(frames.saw(500, CheckFrames.Seen.Face(0.50f)))
+        assertEquals(Looked(CheckOutcome.Match(0.50f, veryDim = false), light = 20f), frames.result())
+    }
+
+    @Test
+    fun `a score that is not a number is not you, and does not stand in the way of a face that matches`() {
+        assertFalse(face(400, score = Float.NaN, light = 120f))
+        assertEquals(CheckOutcome.Mismatch(Float.NaN), frames.outcome())
+        assertTrue(face(500, score = 0.60f, light = 120f))
+        assertEquals(CheckOutcome.Match(0.60f), frames.outcome())
+    }
+
+    @Test
+    fun `of the faces that failed, a score that is a number counts before one that is not`() {
+        assertFalse(face(400, score = Float.NaN, light = 120f))
+        assertFalse(face(500, score = 0.20f, light = 20f))
+        assertEquals(CheckOutcome.Mismatch(0.20f, veryDim = true), frames.outcome())
+        assertTrue(face(600, score = Float.NaN, light = 120f))
+        assertEquals(CheckOutcome.Mismatch(0.20f, veryDim = true), frames.outcome())
+    }
+
+    @Test
+    fun `a face in normal light is not called dim`() {
+        assertTrue(face(400, score = 0.60f, light = 25f))
+        assertEquals(CheckOutcome.Match(0.60f, veryDim = false), frames.outcome())
     }
 }

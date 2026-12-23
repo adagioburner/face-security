@@ -67,7 +67,8 @@ fun CameraScreen(mode: CameraMode, adding: Boolean = false, onFinished: (List<Fl
     var zoomInfo by remember { mutableStateOf("") }
     val previewView = remember { PreviewView(context) }
     val enrolled = remember { if (mode == CameraMode.Test) FaceStore(context).load() else emptyList() }
-    val threshold = remember { Prefs(context).threshold }
+    // The same strictness as the background checks.
+    val strictness = remember { Prefs(context).let { Strictness(it.threshold, it.dimThreshold) } }
 
     DisposableEffect(Unit) {
         val main = Handler(Looper.getMainLooper())
@@ -86,11 +87,12 @@ fun CameraScreen(mode: CameraMode, adding: Boolean = false, onFinished: (List<Fl
                 image.close()
                 return@setAnalyzer
             }
-            val r = try {
+            val (light, exposureChanged, r) = try {
                 val frame = FrameSource.toUprightBitmap(image)
+                val b = FrameSource.brightness(frame)
                 // Same dim-light exposure boost as the background checks, so samples match.
-                FrameSource.adjustExposure(FrameSource.brightness(frame))
-                engine.analyze(frame)
+                val changed = FrameSource.adjustExposure(b)
+                Triple(b, changed, engine.analyze(frame))
             } catch (e: Throwable) {
                 // Something went wrong. Say so, and don't call it "no face".
                 val text = "Could not read this picture: ${failureText(e)}"
@@ -123,15 +125,8 @@ fun CameraScreen(mode: CameraMode, adding: Boolean = false, onFinished: (List<Fl
                     }
                 }
                 CameraMode.Test -> {
-                    val text = when (r) {
-                        is FaceResult.Found -> {
-                            val score = FaceMath.bestScore(r.embedding, enrolled)
-                            "Score %.2f: %s (strictness %.2f)".format(
-                                score, if (score >= threshold) "recognized as you" else "NOT recognized", threshold,
-                            )
-                        }
-                        is FaceResult.NoFace -> "No usable face: ${r.reason}"
-                    }
+                    // The face is held to what a check would hold it to, in the light of this picture.
+                    val text = TestText.picture(light, exposureChanged, r, enrolled, strictness)
                     main.post { status = text }
                     // Also note it in the activity log, at most every few seconds.
                     if (now - lastLogged.get() > 3000) {
@@ -187,6 +182,7 @@ fun CameraScreen(mode: CameraMode, adding: Boolean = false, onFinished: (List<Fl
             style = MaterialTheme.typography.headlineSmall,
         )
         Text(status, style = MaterialTheme.typography.titleMedium)
+        if (mode == CameraMode.Test) Text(TestText.ONE_PICTURE, style = MaterialTheme.typography.bodySmall)
         Text("Frames checked: $frameCount", style = MaterialTheme.typography.bodySmall)
         if (zoomInfo.isNotEmpty()) Text(zoomInfo, style = MaterialTheme.typography.bodySmall)
         if (mode == CameraMode.Enroll) {

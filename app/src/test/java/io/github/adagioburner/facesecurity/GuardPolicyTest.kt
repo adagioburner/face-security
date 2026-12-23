@@ -75,7 +75,46 @@ class GuardPolicyTest {
 
     @Test
     fun `a match in dim light says so in the log`() {
-        assertEquals("You (score %.2f, light %.0f, dim)".format(0.71f, 20f), after(fresh.copy(prevLight = 22f), match, light = 20f).log)
+        assertEquals("You (score %.2f, light %.0f, dim)".format(0.71f, 20f), after(fresh.copy(prevLight = 22f), match.copy(veryDim = true), light = 20f).log)
+    }
+
+    @Test
+    fun `the log calls a face dim when it was held to the dim strictness, not when the check's last frame was dim`() {
+        // The light in the log is that of the check's last frame, which need not be the face's.
+        assertEquals("Not you (score %.2f, light 20), 1/2".format(0.35f), after(fresh, CheckOutcome.Mismatch(0.35f), light = 20f).log)
+        assertEquals("Not you (score %.2f, light 120, dim), 1/2".format(0.25f), after(fresh, CheckOutcome.Mismatch(0.25f, veryDim = true), light = 120f).log)
+        assertEquals("You (score %.2f, light 20)".format(0.71f), after(fresh, match, light = 20f).log)
+    }
+
+    @Test
+    fun `the log calls a face dim also in the line of a check that locks, pays a lock or has one put off`() {
+        val dimStranger = stranger.copy(veryDim = true)
+        val miss = "Not you (score %.2f, light 120, dim)".format(0.12f)
+        assertEquals("$miss, 2/2", after(state(misses = 1), dimStranger).also { assertEquals("unrecognized face", it.lock) }.log)
+        val owing = state(owedLock = "unrecognized face")
+        assertEquals("$miss, 1/2" + GuardPolicy.OWED, after(owing, dimStranger).also { assertEquals("unrecognized face", it.lock) }.log)
+        assertEquals("$miss, 2/2" + GuardPolicy.PUT_OFF, after(state(misses = 1), dimStranger, graceLeft = 6_000).log)
+        assertEquals("You (score %.2f, light 120, dim)".format(0.71f), after(owing, match.copy(veryDim = true)).log)
+    }
+
+    @Test
+    fun `which strictness a face was held to changes nothing but the log`() {
+        var cases = 0
+        for (light in listOf(8f, 20f, 120f)) for (prev in listOf(null, 20f, 120f)) for (misses in 0..1)
+            for (owed in listOf(null, "unrecognized face")) for (graceLeft in listOf(0L, 6_000L)) {
+                val from = state(misses = misses, noFaces = 1, prevLight = prev, owedLock = owed)
+                for ((plain, dim) in listOf(match to match.copy(veryDim = true), stranger to stranger.copy(veryDim = true))) {
+                    val a = after(from, plain, light, graceLeft = graceLeft)
+                    val b = after(from, dim, light, graceLeft = graceLeft)
+                    assertEquals("$plain at $light after $prev", a.copy(log = ""), b.copy(log = ""))
+                    // The line that gives a score says "dim" after the light. A line for sudden darkness gives no score.
+                    val scored = a.log.startsWith("You (") || a.log.startsWith("Not you (")
+                    assertEquals(if (scored) a.log.replaceFirst(")", ", dim)") else a.log, b.log)
+                    assertFalse(a.log, a.log.contains(", dim"))
+                    cases++
+                }
+            }
+        assertEquals(3 * 3 * 2 * 2 * 2 * 2, cases)
     }
 
     // Someone else
@@ -1159,6 +1198,25 @@ class GuardPolicyTest {
         assertNull(step.log, step.lock)
         assertEquals("Check failed (no picture was judged in time)", step.log)
         assertEquals("the reading from before stands", 60f, step.state.prevLight)
+    }
+
+    @Test
+    fun `a face that is not you in normal light is not let through because the room went dim`() {
+        // Finding 7. One miss locks here. Before, the 0.35 was held to the dim strictness of the last frame and passed.
+        val frames = CheckFrames(threshold = 0.45f, dimThreshold = 0.30f)
+        assertTrue(frames.begin(400))
+        frames.measured(60f)
+        assertFalse(frames.saw(400, CheckFrames.Seen.Face(0.35f)))
+        assertTrue(frames.begin(1_801))
+        frames.measured(20f)
+        assertTrue(frames.saw(1_801, CheckFrames.Seen.NoFace("no face")))
+        val looked = frames.result()
+        assertEquals(Looked(CheckOutcome.Mismatch(0.35f), light = 20f), looked)
+        val step = after(fresh, looked.outcome, looked.light, settings.copy(missesToLock = 1))
+        assertEquals("unrecognized face", step.lock)
+        assertEquals("Not you (score %.2f, light 20), 1/1".format(0.35f), step.log)
+        // After a check in normal light the same frames lock at once, for sudden darkness. Before, they were a match and locked nothing.
+        assertEquals("sudden darkness", after(state(prevLight = 60f), looked.outcome, looked.light).lock)
     }
 
     @Test
