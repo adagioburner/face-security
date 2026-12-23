@@ -3,9 +3,9 @@
 #
 #   check-apk.sh <apk> [SHA-256 of the signing certificate it must carry]
 #
-# Fails if the APK can't be read, asks for the INTERNET permission, has no version or, when a
-# certificate is given, is not signed with it. In GitHub Actions the version becomes the step's
-# "version" output.
+# Fails if the APK can't be read, asks for the INTERNET permission, does not name the app's
+# Application class, has no version or, when a certificate is given, is not signed with it. In
+# GitHub Actions the version becomes the step's "version" output.
 set -euo pipefail
 
 APK="$1"
@@ -22,6 +22,14 @@ fi
 # The app promises that nothing leaves the phone, so it must not be able to use the network.
 if grep -qF "name='android.permission.INTERNET'" <<<"$PERMISSIONS"; then
   echo "::error::${APK} asks for the INTERNET permission."
+  exit 1
+fi
+
+# The app's Application class is what keeps the activity log on storage. Without it in the
+# manifest nothing else fails: the log is just gone at every restart.
+MANIFEST=$("${TOOLS}aapt2" dump xmltree --file AndroidManifest.xml "$APK")
+if ! grep -qF '="io.github.adagioburner.facesecurity.FaceSecurityApp"' <<<"$MANIFEST"; then
+  echo "::error::${APK} does not name FaceSecurityApp as its Application class."
   exit 1
 fi
 

@@ -55,6 +55,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import java.time.LocalDate
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
@@ -503,8 +504,10 @@ private fun HomeScreen(key: Int, onSwitched: () -> Unit, onEnroll: () -> Unit, o
             style = MaterialTheme.typography.bodySmall,
         )
         OutlinedButton(onClick = { Stats.reset() }) { Text("Reset counters") }
+        Stats.logNote(stats)?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+        val log = remember(stats.log, key) { LogLines.shown(stats.log, LocalDate.now()) }
         Text(
-            stats.log.joinToString("\n").ifEmpty {
+            log.joinToString("\n").ifEmpty {
                 if (stats.running) "No checks yet. The first one comes at most $interval s after you unlock or turn protection on."
                 else "No activity yet. Turn Protection on to start checks."
             },
