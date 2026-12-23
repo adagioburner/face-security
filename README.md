@@ -11,7 +11,8 @@ won't expect.
 
 - **Your face:** Android doesn't let apps use the face enrolled for unlocking, so the app
   registers its own copy during setup (6 quick samples). It stores numbers describing your
-  face (embeddings), not photos, in the app's private storage.
+  face (embeddings), not photos, in the app's private storage. Face files left by earlier
+  versions of the app, which this version cannot use, are deleted when the app starts.
 - **Matching:** ML Kit finds the face and five landmarks, the face is aligned to 112×112,
   and [MobileFaceNet](https://huggingface.co/qualcomm/MobileFaceNet) (TFLite, Apache-2.0)
   turns it into a 128-number embedding. A face counts as yours when its cosine similarity
@@ -46,6 +47,10 @@ won't expect.
   with none in between that judged a face, the app shows a notification and the Protection
   line says so, until a check judges a face again. Until then the camera is not left off in
   the dark either.
+  If the file with your registered face cannot be read, or is gone, while protection is
+  running, every check fails the same way and is not skipped quietly. The app then opens on
+  its setup screen, where the step for registering your face says what happened, and
+  registering again replaces the file.
 - **Trusted Wi-Fi (optional):** checks pause on Wi-Fi networks you mark as trusted. Android
   only reveals the Wi-Fi name to apps with precise location permission, so the app asks for
   it when you tap "Trust". Without it, everything else works; there's just no pause.

@@ -80,6 +80,7 @@ class GuardService : LifecycleService() {
         Notifications.cancel(this, Notifications.ID_CHECKS)
         prefs = Prefs(this)
         store = FaceStore(this)
+        FaceStore.deleteOldFormats(this)
         worker = Executors.newSingleThreadExecutor()
         engine = FaceEngine(this)
         session = GuardPolicy.begin(now(), prefs.intervalSec * 1000L)
@@ -299,8 +300,11 @@ class GuardService : LifecycleService() {
 
     /** Opens the front camera, looks for up to ~2 s, closes it. */
     private suspend fun check(): Looked {
-        val enrolled = store.load()
-        if (enrolled.isEmpty()) return Looked.NOTHING_REGISTERED
+        val enrolled = when (val stored = store.read()) {
+            is StoredFace.Samples -> stored.samples
+            // No face to compare with, or a file that cannot be read: a failed check, not one to skip quietly.
+            is StoredFace.NoSamples -> return Looked.noSamples(stored)
+        }
 
         // The rules for the frames are in CheckFrames. Here they are only fetched and handed over.
         val frames = CheckFrames(prefs.threshold, prefs.dimThreshold)

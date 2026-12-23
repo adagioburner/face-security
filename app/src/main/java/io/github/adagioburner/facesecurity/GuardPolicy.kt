@@ -11,12 +11,13 @@ internal sealed interface CheckOutcome {
     /** No face, or a face that couldn't be judged. */
     data class NoFace(val reason: String) : CheckOutcome
 
-    /** The check could not look, and nothing went wrong: no face is registered, or the camera gave no picture. */
+    /** The check could not look, and nothing went wrong: the camera gave no picture. */
     data class Skipped(val reason: String) : CheckOutcome
 
     /**
-     * Something went wrong: the camera or the face engine failed, or no picture was judged in
-     * time. Whether the check has a picture to go by is in the light that comes with it ([Looked]).
+     * Something went wrong: the camera or the face engine failed, no picture was judged in time,
+     * or there is no registered face to compare with. Whether the check has a picture to go by
+     * is in the light that comes with it ([Looked]).
      */
     data class Failed(val reason: String) : CheckOutcome
 
@@ -31,7 +32,18 @@ internal sealed interface CheckOutcome {
  */
 internal data class Looked(val outcome: CheckOutcome, val light: Float?) {
     companion object {
-        val NOTHING_REGISTERED = Looked(CheckOutcome.Skipped("no face enrolled"), light = null)
+        /**
+         * Protection is on and no face is registered. The app does not start protection without
+         * one, so the face file has gone missing since, and the guard cannot check. That is a
+         * failure and not a check to skip quietly.
+         */
+        val NOTHING_REGISTERED = Looked(CheckOutcome.Failed("no face is registered"), light = null)
+
+        /** What a check comes to when there are no samples to compare a face with. The camera is not opened. */
+        fun noSamples(missing: StoredFace.NoSamples): Looked = when (missing) {
+            StoredFace.None -> NOTHING_REGISTERED
+            is StoredFace.Unreadable -> Looked(CheckOutcome.Failed("the registered face cannot be read: ${missing.reason}"), light = null)
+        }
 
         /** One of the app's camera screens had the camera or took it. */
         val INTERRUPTED = Looked(CheckOutcome.Interrupted, light = null)

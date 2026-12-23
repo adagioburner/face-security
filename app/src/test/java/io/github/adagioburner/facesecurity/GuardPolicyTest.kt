@@ -1450,7 +1450,7 @@ class GuardPolicyTest {
 
     @Test
     fun `a check that saw no face, could not look or was interrupted leaves the count as it is`() {
-        for (outcome in listOf(nobody, CheckOutcome.NoFace(GuardPolicy.TOO_DARK), busy, Looked.NOTHING_REGISTERED.outcome, CheckOutcome.Interrupted)) {
+        for (outcome in listOf(nobody, CheckOutcome.NoFace(GuardPolicy.TOO_DARK), busy, CheckOutcome.Interrupted)) {
             for (n in listOf(0, 2, 3, 5)) {
                 val checked = check(afterFailed(n), outcome)
                 assertEquals("$outcome after $n", n, checked.session.failedSinceJudged)
@@ -1523,7 +1523,49 @@ class GuardPolicyTest {
         )
         assertEquals(Looked(CheckOutcome.Failed("no picture was judged in time"), light = null), Looked.NOT_JUDGED)
         assertEquals(Looked(CheckOutcome.Skipped("camera busy or unavailable"), light = null), Looked.NO_FRAME)
-        assertEquals(Looked(CheckOutcome.Skipped("no face enrolled"), light = null), Looked.NOTHING_REGISTERED)
+        assertEquals(Looked(CheckOutcome.Failed("no face is registered"), light = null), Looked.NOTHING_REGISTERED)
         assertEquals(Looked(CheckOutcome.Interrupted, light = null), Looked.INTERRUPTED)
+    }
+
+    // No face to compare with
+
+    private val cutOff = StoredFace.Unreadable("it is 61 bytes long, and 3 samples of 4 values take 64")
+
+    @Test
+    fun `a face file that cannot be read makes a failed check that says why, not a skipped one`() {
+        assertEquals(
+            Looked(CheckOutcome.Failed("the registered face cannot be read: it is 61 bytes long, and 3 samples of 4 values take 64"), light = null),
+            Looked.noSamples(cutOff),
+        )
+        assertEquals(Looked.NOTHING_REGISTERED, Looked.noSamples(StoredFace.None))
+    }
+
+    @Test
+    fun `such a check is logged and counted as failed, and the third one warns`() {
+        for (missing in listOf(cutOff, StoredFace.None)) {
+            val looked = Looked.noSamples(missing)
+            val reason = (looked.outcome as CheckOutcome.Failed).reason
+            val first = check(began, looked.outcome, looked.light)
+            assertEquals("Check failed ($reason)", first.step.log)
+            assertEquals(GuardPolicy.Counter.Failed, first.step.counter)
+            assertNull(first.step.lock)
+            assertEquals(1, first.session.failedSinceJudged)
+            assertNull(first.warn)
+            val third = check(check(first.session, looked.outcome, looked.light).session, looked.outcome, looked.light)
+            assertEquals(3, third.session.failedSinceJudged)
+            assertEquals("3 checks have failed since a face was last judged ($reason). Open the app to see the log.", third.warn)
+        }
+    }
+
+    @Test
+    fun `it settles nothing about a lock that was put off, and does not let the camera be left off in the dark`() {
+        val looked = Looked.noSamples(cutOff)
+        val owing = began.copy(state = began.state.copy(owedLock = "unrecognized face", prevLight = 20f))
+        val checked = check(owing, looked.outcome, looked.light)
+        assertNull(checked.step.lock)
+        assertEquals("unrecognized face", checked.session.state.owedLock)
+        val dim = began.copy(state = began.state.copy(prevLight = 20f))
+        assertTrue(GuardPolicy.skipCameraInDark(true, 0f, dim))
+        assertFalse(GuardPolicy.skipCameraInDark(true, 0f, check(dim, looked.outcome, looked.light).session))
     }
 }

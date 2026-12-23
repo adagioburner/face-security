@@ -63,6 +63,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Notifications.createChannels(this)
+        FaceStore.deleteOldFormats(this)
         setContent {
             MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
                 Surface(Modifier.fillMaxSize()) {
@@ -246,7 +247,9 @@ private fun SetupScreen(key: Int, onEnroll: () -> Unit) {
     var permTick by remember { mutableIntStateOf(0) }
     val camera = remember(key, permTick) { MainActivity.hasCamera(context) }
     val notifications = remember(key, permTick) { MainActivity.hasNotifications(context) }
-    val face = remember(key) { FaceStore(context).hasFace() }
+    val stored = remember(key) { FaceStore(context).read() }
+    val face = stored is StoredFace.Samples
+    val faceNote = remember(key) { stored.setupNote(Prefs(context).armed) }
     val admin = remember(key) { LockAdmin.isEnabled(context) }
     val askPermissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         permTick++
@@ -272,7 +275,8 @@ private fun SetupScreen(key: Int, onEnroll: () -> Unit) {
         Step(
             2, "Register your face", face,
             "Android doesn't let apps use the face you set up for unlocking, so this app keeps its own copy: " +
-                "a set of numbers describing your face, not a photo, stored only in this app.",
+                "a set of numbers describing your face, not a photo, stored only in this app." +
+                (faceNote?.let { "\n\n$it" } ?: ""),
             if (camera) "Register my face" else null,
             onEnroll,
         )
