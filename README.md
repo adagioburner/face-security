@@ -83,6 +83,17 @@ won't expect.
   permission is removed either. It shows its setup screen, which has a button to switch
   protection off. To remove the app from there, switch protection off, then deactivate Face
   Security in Settings → Device admin apps.
+- **The log:** under Activity the app lists what it did: each check with its result, each
+  lock, and when protection started or stopped. The lines are also written to two small
+  files in the app's private storage, next to your registered face, so that they are still
+  there after the app was restarted, stopped by Android or updated. "The app started" marks
+  such a new start: the lines under it are from before. Each file takes 64 KB, about 1,300
+  of the commonest line, and when the first is full the older one is dropped. The screen
+  shows the newest 50. A line says the time, and lines of earlier days have the day above
+  them. If lines cannot be written, for example because the phone is full, a note above the
+  list says so for as long as that lasts, and they are in the list until the app restarts.
+  "Reset counters" deletes the log too. The log never leaves the phone: the app has no
+  internet permission, and the files are in the folder that Android leaves out of backups.
 
 ## Defaults
 
