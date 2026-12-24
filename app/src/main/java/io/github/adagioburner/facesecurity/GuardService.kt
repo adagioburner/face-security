@@ -14,19 +14,15 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Foreground service that, while the screen is on and unlocked, takes a quick look through the
@@ -35,24 +31,29 @@ import java.util.concurrent.atomic.AtomicReference
  */
 class GuardService : LifecycleService() {
 
-    private sealed interface Outcome {
-        data class Match(val score: Float) : Outcome
-        data class Mismatch(val score: Float) : Outcome
-        data class NoFace(val reason: String) : Outcome
-        data class Skipped(val reason: String) : Outcome
-
-        /** One of the app's camera screens had the camera or took it, so the check says nothing. */
-        data object Interrupted : Outcome
-    }
-
     private lateinit var prefs: Prefs
     private lateinit var store: FaceStore
     private lateinit var engine: FaceEngine
     private lateinit var worker: ExecutorService
     private var earphones: EarphoneWatch? = null
 
+    /** Tells a real unlock from a screen that merely went off and on. Used on the main thread only. */
+    private val unlockTracker = UnlockTracker(appLockShowsMs = CHECK_TIMEOUT_MS + 5000)
+
+    /**
+     * What the loop remembers. [GuardPolicy] decides every change to it. Read and written on the
+     * main thread only: by the loop, and by the earphone callbacks while the loop waits.
+     */
+    private lateinit var session: GuardPolicy.Session
+
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_USER_PRESENT) {
+                unlockTracker.lockScreenDismissed(
+                    nowMs = now(),
+                    deviceSecure = LockAdmin.phoneHasLock(this@GuardService),
+                )
+            }
             wake.trySend(intent.action ?: "")
         }
     }
@@ -75,10 +76,22 @@ class GuardService : LifecycleService() {
             return
         }
         Notifications.cancel(this, Notifications.ID_REARM)
+        // A warning left over from an earlier run says nothing about this one.
+        Notifications.cancel(this, Notifications.ID_CHECKS)
+        // Not on a phone without a lock of its own: stop before the log or the app's state says protection is on.
+        if (stopIfPhoneHasNoLock()) return
         prefs = Prefs(this)
         store = FaceStore(this)
+        FaceStore.deleteOldFormats(this)
         worker = Executors.newSingleThreadExecutor()
         engine = FaceEngine(this)
+        session = GuardPolicy.begin(now(), prefs.intervalSec * 1000L)
+        onAppLock = {
+            unlockTracker.lockedByApp(now())
+            // Have the loop look at once. It may be waiting for a check that is minutes away, and
+            // on phones where the screen events do not arrive nothing else would wake it.
+            wake.trySend(EVENT_LOCKED)
+        }
         ContextCompat.registerReceiver(
             this, screenReceiver,
             IntentFilter().apply {
@@ -88,11 +101,8 @@ class GuardService : LifecycleService() {
             },
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
-        earphones = EarphoneWatch(this) { name ->
-            // Also paused on trusted Wi-Fi, where taking earphones off is normal.
-            if (prefs.lockOnEarphonesLost && isUnlockedAndOn() && !TrustedWifi.onTrusted(this)) {
-                lock("$name disconnected")
-            }
+        earphones = EarphoneWatch(this, ::now) { lost, lostAtMs ->
+            if (earphoneLockApplies()) earphoneStep(GuardPolicy.earphonesLost(session, lost, lostAtMs, now()))
             settingsChanged()
         }.also { it.start() }
         Stats.update { it.copy(running = true) }
@@ -102,197 +112,209 @@ class GuardService : LifecycleService() {
 
     override fun onDestroy() {
         if (::worker.isInitialized) {
+            onAppLock = null
             unregisterReceiver(screenReceiver)
             earphones?.stop()
             worker.execute { engine.close() }
             worker.shutdown()
         }
-        Stats.update { it.copy(running = false, paused = false, phase = "") }
+        Stats.update { Stats.stopped(it) }
+        Notifications.cancel(this, Notifications.ID_CHECKS)
         Stats.log("Protection off")
         super.onDestroy()
     }
 
-    private fun isUnlockedAndOn(): Boolean {
-        val pm = getSystemService(PowerManager::class.java)
+    /** What Android says about the screen and the lock at this moment. */
+    private data class Device(val screenOn: Boolean, val lockScreenShowing: Boolean, val credentialsRequired: Boolean) {
+        val inUse get() = screenOn && !lockScreenShowing
+    }
+
+    private fun device(): Device {
         val km = getSystemService(KeyguardManager::class.java)
-        return pm.isInteractive && !km.isKeyguardLocked
+        return Device(
+            screenOn = getSystemService(PowerManager::class.java).isInteractive,
+            lockScreenShowing = km.isKeyguardLocked,
+            credentialsRequired = km.isDeviceLocked,
+        )
+    }
+
+    private fun isUnlockedAndOn(): Boolean =
+        getSystemService(PowerManager::class.java).isInteractive && !getSystemService(KeyguardManager::class.java).isKeyguardLocked
+
+    private fun now() = SystemClock.elapsedRealtime()
+
+    /** Earphones lock only while the phone is in use, and not on trusted Wi-Fi, where taking them off is normal. */
+    private fun earphoneLockApplies() = prefs.lockOnEarphonesLost && isUnlockedAndOn() && !TrustedWifi.onTrusted(this)
+
+    /**
+     * Waits until the phone is in use again. Returns what happened while it was not, and the
+     * signal that showed it was back.
+     */
+    private suspend fun waitUntilInUse(first: Device): Pair<UnlockTracker.Verdict, String> {
+        var device = first
+        var signal = ""
+        var noticedBy = ""
+        var wasInUse = false
+        while (true) {
+            if (device.inUse && !wasInUse) noticedBy = signal
+            wasInUse = device.inUse
+            val look = unlockTracker.look(
+                nowMs = now(),
+                screenOn = device.screenOn,
+                lockScreenShowing = device.lockScreenShowing,
+                credentialsRequired = device.credentialsRequired,
+            )
+            when (look) {
+                is UnlockTracker.Look.Back -> return look.verdict to noticedBy
+                // Wake on screen events, but don't rely on them: on some phones they don't arrive,
+                // so also look again on a timer. The timer doesn't wake the phone from sleep (it
+                // only runs while the CPU is already awake), so with the screen off it costs nothing.
+                is UnlockTracker.Look.Again -> signal = withTimeoutOrNull(look.inMs) { wake.receive() } ?: "poll"
+            }
+            device = device()
+        }
+    }
+
+    /** Takes over what [GuardPolicy] decided, and writes its lines to the log. */
+    private fun apply(turn: GuardPolicy.Turn) {
+        session = turn.session
+        turn.log.forEach { Stats.log(it) }
     }
 
     private suspend fun guardLoop() {
-        var misses = 0
-        var noFaces = 0 // checks in a row with no face, in usable light
-        var pausedFor: String? = null
-        var prevLight: Float? = null // brightness at the previous check, while continuously unlocked
-        var delayMs = prefs.intervalSec * 1000L
         wake.tryReceive() // forget an event from before this service started
         while (true) {
-            if (!isUnlockedAndOn()) {
-                // Locked or screen off: reset and wait until someone unlocks.
-                misses = 0
-                noFaces = 0
-                prevLight = null
-                delayMs = prefs.intervalSec * 1000L
-                phase("waiting for unlock")
-                // Wake on screen events, but don't rely on them: on some phones they don't
-                // arrive, so also re-check every few seconds. This timer doesn't wake the phone
-                // from sleep (it only runs while the CPU is already awake), so with the screen
-                // off it costs nothing.
-                var lastSignal = ""
-                while (!isUnlockedAndOn()) {
-                    lastSignal = withTimeoutOrNull(POLL_MS) { wake.receive() } ?: "poll"
-                }
-                Stats.log("Unlocked (noticed by $lastSignal)")
-                unlockedAt = SystemClock.elapsedRealtime()
+            if (stopIfPhoneHasNoLock()) return
+            val device = device()
+            if (!device.inUse) {
+                // Locked or screen off: wait until the phone is in use again, and note on the way
+                // whether somebody unlocked it.
+                phase("screen off or locked")
+                val (verdict, noticedBy) = waitUntilInUse(device)
+                apply(GuardPolicy.backInUse(session, verdict, noticedBy, now(), prefs.intervalSec * 1000L))
                 continue
             }
             val n = prefs.intervalSec * 1000L
-            // Decide about trusted Wi-Fi before waiting, so a change shows up right away.
-            val reason = pauseReason()
-            val trusted = reason != null
-            if (reason != pausedFor) {
-                val wasAppCamera = pausedFor == PAUSE_APP_CAMERA
-                pausedFor = reason
-                Stats.update { it.copy(paused = trusted) }
-                Stats.log(if (reason != null) "Paused: $reason" else "Resumed checks")
-                // Check soon after resuming instead of waiting a full interval. After one of the
-                // app's own camera screens there is no hurry: whoever used it got past the app's lock.
-                if (!trusted && !wasAppCamera) delayMs = minOf(delayMs, RESUME_CHECK_MS)
-            }
-            if (trusted) {
-                misses = 0
-                noFaces = 0
-                prevLight = null
-                delayMs = n
-                phase("paused, $reason")
+            // Decide about a pause before waiting, so a change shows up right away.
+            val pause = pauseNow()
+            apply(GuardPolicy.pauseIs(session, pause, now(), n))
+            Stats.update { it.copy(paused = pause != null) }
+            if (pause != null) {
+                phase("paused, ${pause.reason}")
                 // Re-check the network every interval, or right away when settings change.
                 withTimeoutOrNull(n) { wake.receive() }
                 continue
             }
 
-            phase("next check at " + clock.format(Date(System.currentTimeMillis() + delayMs)))
-            // Sleep, but wake early if the screen turns off or settings change.
-            val event = withTimeoutOrNull(delayMs) { wake.receive() }
-            if (event != null) {
-                if (event == EVENT_SETTINGS) delayMs = minOf(delayMs, RESUME_CHECK_MS)
-                continue
+            // Sleep until the check is due, but wake early if the screen turns off or settings
+            // change. The due time stays where it is across those, so they cannot push a check back.
+            val wait = session.state.dueAtMs - now()
+            if (wait > 0) {
+                phase("next check at " + clock.format(Date(System.currentTimeMillis() + wait)))
+                val event = withTimeoutOrNull(wait) { wake.receive() }
+                if (event != null) {
+                    if (event == EVENT_SETTINGS) session = session.copy(state = GuardPolicy.checkSoon(session.state, now()))
+                    continue
+                }
             }
             if (!isUnlockedAndOn()) continue
-            if (pauseReason() != null) continue
+            if (pauseNow() != null) continue
 
-            // Very dark (e.g. browsing in bed at night): skip the camera to save battery, it couldn't
-            // judge a face anyway. Not when the previous check was in normal light, because a sudden
-            // drop into darkness (pocket, purse) must still be checked and can lock.
+            // Very dark, by the light sensor: leave the camera off to save battery.
             val lux = AmbientLight.readLux(this)
-            if (prefs.skipInDark && lux != null && lux < DARK_LUX && (prevLight == null || prevLight!! < LIGHT_NORMAL)) {
+            if (GuardPolicy.skipCameraInDark(prefs.skipInDark, lux, session)) {
                 Stats.update { it.copy(skipped = it.skipped + 1) }
                 Stats.log("Skipped camera (dark, %.0f lux)".format(lux))
-                delayMs = n
+                session = session.copy(state = GuardPolicy.afterDarkSkip(session.state, now(), n))
                 continue
             }
 
             phase("checking")
-            val outcome = withTimeoutOrNull(CHECK_TIMEOUT_MS) { check() } ?: Outcome.Skipped("check took too long")
-            if (outcome is Outcome.Interrupted) {
-                // One of the app's camera screens had the camera or took it during the check. What
-                // the check saw, if anything, is incomplete and counts for nothing. The next check
-                // waits a full interval, as after any visit to those screens.
-                Stats.log("Check interrupted: the app is using the camera")
-                delayMs = n
-                continue
-            }
-            // Sudden darkness: normal light at the previous check, near-dark now, the screen
-            // stayed unlocked in between, and the face wasn't confirmed. Lock right away.
-            if (outcome !is Outcome.Skipped) {
-                val before = prevLight
-                val now = lastLight
-                prevLight = now
-                if (prefs.lockOnSuddenDark && outcome !is Outcome.Match && suddenDark(before, now)) {
-                    Stats.update { it.copy(noFace = it.noFace + if (outcome is Outcome.NoFace) 1 else 0) }
-                    Stats.log("Sudden darkness (light %.0f → %.0f), face not confirmed".format(before, now))
-                    lock("sudden darkness")
-                    misses = 0
-                    delayMs = n
-                    continue
-                }
-            }
-            when (val o = outcome) {
-                is Outcome.Match -> {
-                    misses = 0
-                    noFaces = 0
-                    delayMs = if (delayMs < n) n else minOf((delayMs * 1.5).toLong(), 2 * n)
-                    Stats.update { it.copy(matches = it.matches + 1, lastScore = o.score) }
-                    Stats.log("You (score %.2f, light %.0f%s)".format(o.score, lastLight ?: -1f, dimTag()))
-                }
-                is Outcome.Mismatch -> {
-                    misses++
-                    noFaces = 0
-                    Stats.update { it.copy(misses = it.misses + 1, lastScore = o.score) }
-                    Stats.log("Not you (score %.2f, light %.0f%s), %d/%d".format(o.score, lastLight ?: -1f, dimTag(), misses, prefs.missesToLock))
-                    if (misses >= prefs.missesToLock) {
-                        lock("unrecognized face")
-                        misses = 0
-                    }
-                    delayMs = prefs.retrySec * 1000L
-                }
-                is Outcome.NoFace -> {
-                    Stats.update { it.copy(noFace = it.noFace + 1) }
-                    val light = lastLight ?: -1f
-                    // Low light is the one innocent reason for not seeing a face, so it doesn't count
-                    // (and doesn't reset the count either).
-                    val lowLight = o.reason == "too dark" || light < LIGHT_LOW
-                    val k = prefs.noFaceToLock
-                    if (lowLight || k == 0) {
-                        Stats.log("No face (${o.reason}, light %.0f)%s".format(light, if (lowLight && k > 0) ", low light, not counted" else ""))
-                    } else {
-                        noFaces++
-                        Stats.log("No face (${o.reason}, light %.0f), %d/%d".format(light, noFaces, k))
-                        if (noFaces >= k) {
-                            lock("no face seen $k times")
-                            noFaces = 0
-                        }
-                    }
-                    delayMs = n
-                }
-                is Outcome.Skipped -> {
-                    Stats.update { it.copy(skipped = it.skipped + 1) }
-                    Stats.log("Skipped (${o.reason})")
-                    delayMs = n
-                }
-                is Outcome.Interrupted -> Unit // handled right after the check
-            }
+            val (outcome, light) = withTimeoutOrNull(CHECK_TIMEOUT_MS) { check() } ?: Looked.TOOK_TOO_LONG
+            val settings = GuardPolicy.Settings(
+                intervalMs = n,
+                retryMs = prefs.retrySec * 1000L,
+                missesToLock = prefs.missesToLock,
+                noFaceToLock = prefs.noFaceToLock,
+                lockOnSuddenDark = prefs.lockOnSuddenDark,
+            )
+            val checked = GuardPolicy.afterCheck(session, outcome, light, settings, now())
+            val step = checked.step
+            session = checked.session
+            Stats.update { Stats.counted(it, checked) }
+            checked.log.forEach { Stats.log(it) }
+            checked.warn?.let { Notifications.checksFail(this, it) }
+            if (checked.allClear) Notifications.cancel(this, Notifications.ID_CHECKS)
+            step.lock?.let { lock(it) }
         }
+    }
+
+    /** The guard has stopped itself, and has said so. */
+    private var stopping = false
+
+    /**
+     * The app's lock rests on the phone's own, so on a phone without a PIN, pattern or password
+     * the guard does not run: it says why, in the log and in the "Face Security is off"
+     * notification, and stops. Returns whether it has stopped.
+     *
+     * Called before the guard starts, on every pass of the loop and before every lock, because
+     * this app is not told when the phone's lock is removed.
+     */
+    private fun stopIfPhoneHasNoLock(): Boolean {
+        if (stopping) return true
+        val why = GuardPolicy.stopsBecause(LockAdmin.phoneHasLock(this)) ?: return false
+        stopping = true
+        Stats.log(why)
+        Notifications.rearm(this)
+        stopSelf()
+        return true
     }
 
     private val clock = SimpleDateFormat("HH:mm:ss", Locale.US)
 
-    /** Scene brightness (0-255) seen by the last check, or null if no frame was analyzed. */
-    private var lastLight: Float? = null
-
-    /** A drop from normal light to near darkness between two checks. */
-    private fun suddenDark(before: Float?, now: Float?): Boolean =
-        before != null && now != null && before >= LIGHT_NORMAL && now <= LIGHT_DARK && now * LIGHT_DROP_RATIO <= before
-
     /** Why checks are paused right now (the app's own camera screen, trusted Wi-Fi or earphones), or null if they aren't. */
-    private fun pauseReason(): String? {
-        if (handover.appHasCamera) return PAUSE_APP_CAMERA
-        if (TrustedWifi.onTrusted(this)) return "on trusted Wi-Fi"
-        TrustedEarphones.connectedTrusted(this)?.let { return "trusted earphones connected (${it.name})" }
+    private fun pauseNow(): GuardPolicy.Pause? {
+        if (handover.appHasCamera) return GuardPolicy.Pause(PAUSE_APP_CAMERA, appCamera = true)
+        if (TrustedWifi.onTrusted(this)) return GuardPolicy.Pause("on trusted Wi-Fi")
+        TrustedEarphones.connectedTrusted(this)?.let { return GuardPolicy.Pause("trusted earphones connected (${it.name})") }
         return null
     }
 
-    private fun dimTag() = lastLight?.let { if (it < DIM_CUTOFF) ", dim" else "" } ?: ""
-
     private fun phase(p: String) = Stats.update { it.copy(phase = p) }
 
-    /** When the phone was last unlocked (someone entered the PIN, or face/fingerprint). */
-    private var unlockedAt = 0L
-
-    private fun lock(why: String) {
-        // Safety net against lock loops: whoever just unlocked knew the PIN, so give them a moment.
-        if (SystemClock.elapsedRealtime() - unlockedAt < UNLOCK_GRACE_MS) {
-            Stats.log("Would lock ($why), but the phone was unlocked just now; skipping")
-            return
+    /**
+     * Does what [GuardPolicy] decided about earphones that disconnected: locks now, or comes back
+     * when the time after the unlock is over.
+     */
+    private fun earphoneStep(step: GuardPolicy.EarphoneStep) {
+        session = step.session
+        step.log?.let { Stats.log(it) }
+        step.lock?.let { lock(it) }
+        val timer = step.timer ?: return
+        lifecycleScope.launch {
+            // This timer stands still while the phone sleeps, and runs on when it wakes.
+            delay(timer.inMs)
+            earphoneStep(
+                GuardPolicy.earphoneWaitOver(
+                    session,
+                    unlockedAtMs = timer.unlockedAtMs,
+                    nowMs = now(),
+                    settingOn = prefs.lockOnEarphonesLost,
+                    onTrustedWifi = TrustedWifi.onTrusted(this@GuardService),
+                    lockedAlready = device().credentialsRequired,
+                    connected = earphones?.connectedAddresses() ?: emptySet(),
+                ),
+            )
         }
+    }
+
+    /**
+     * Locks at once. Whether the time after an unlock allows it is settled before: by
+     * [GuardPolicy.afterCheck] for the checks and by [GuardPolicy.earphonesLost] for the earphones.
+     */
+    private fun lock(why: String) {
+        // Nothing is called a lock on a phone that has none of its own.
+        if (stopIfPhoneHasNoLock()) return
         Stats.update { it.copy(locks = it.locks + 1) }
         if (LockAdmin.lockNow(this)) {
             Stats.log("Locked: $why")
@@ -303,115 +325,96 @@ class GuardService : LifecycleService() {
     }
 
     /** Opens the front camera, looks for up to ~2 s, closes it. */
-    private suspend fun check(): Outcome {
-        val enrolled = store.load()
-        if (enrolled.isEmpty()) return Outcome.Skipped("no face enrolled")
+    private suspend fun check(): Looked {
+        val enrolled = when (val stored = store.read()) {
+            is StoredFace.Samples -> stored.samples
+            // No face to compare with, or a file that cannot be read: a failed check, not one to skip quietly.
+            is StoredFace.NoSamples -> return Looked.noSamples(stored)
+        }
 
-        val result = CompletableDeferred<FaceResult?>()
-        val lastNoFace = AtomicReference<FaceResult.NoFace?>(null)
-        val frames = AtomicInteger(0)
-        val light = AtomicReference<Float?>(null)
-        val best = AtomicReference<Pair<FaceResult.Found, Float>?>(null)
-        val found = AtomicInteger(0)
-        val normalThreshold = prefs.threshold
-        val dimThreshold = minOf(prefs.dimThreshold, normalThreshold)
-        // Very dim pictures are grainy and score lower even for you, so they get their own strictness.
-        fun thresholdFor(light: Float?) = if (light != null && light < DIM_CUTOFF) dimThreshold else normalThreshold
-        val settleUntil = AtomicLong(0)
-        val lookUntil = AtomicLong(WARMUP_MS + LOOK_MS)
+        // The rules for the frames are in CheckFrames. Here they are only fetched and handed over.
+        val frames = CheckFrames(prefs.threshold, prefs.dimThreshold)
+        val seenEnough = CompletableDeferred<Unit>()
         val analysis: ImageAnalysis = FrameSource.analysis()
         val start = SystemClock.elapsedRealtime()
         analysis.setAnalyzer(worker) { image ->
             val t = SystemClock.elapsedRealtime() - start
-            if (result.isCompleted || t < WARMUP_MS || t < settleUntil.get()) {
+            // Both are needed: only seenEnough knows that the wait below is over or that a
+            // camera screen took the camera.
+            if (seenEnough.isCompleted || !frames.begin(t)) {
                 image.close()
                 return@setAnalyzer
             }
-            frames.incrementAndGet()
-            val r = try {
+            val seen = try {
                 val frame = FrameSource.toUprightBitmap(image)
                 val b = FrameSource.brightness(frame)
-                light.set(b)
+                frames.measured(b)
                 if (FrameSource.adjustExposure(b)) {
-                    // Dim: exposure raised. Give the camera time to settle, and look a bit longer.
-                    settleUntil.set(t + SETTLE_MS)
-                    lookUntil.set(maxOf(lookUntil.get(), t + SETTLE_MS + LOOK_AFTER_SETTLE_MS))
+                    // The exposure was changed for this light. This frame says nothing more.
+                    frames.exposureChanged(t)
                     return@setAnalyzer
                 }
-                engine.analyze(frame)
-            } catch (e: Throwable) {
-                FaceResult.NoFace("error: ${e.javaClass.simpleName}: ${e.message}")
-            }
-            when {
-                r is FaceResult.Found -> {
-                    // Score right away. A match ends the check; otherwise keep looking at a few more
-                    // frames and keep the best score, so one bad frame doesn't count as "not you".
-                    val score = FaceMath.bestScore(r.embedding, enrolled)
-                    val prev = best.get()
-                    if (prev == null || score > prev.second) best.set(r to score)
-                    if (score >= thresholdFor(light.get()) || found.incrementAndGet() >= MAX_FACE_FRAMES) result.complete(best.get()!!.first)
-                    else if (t > lookUntil.get()) result.complete(best.get()!!.first)
+                when (val r = engine.analyze(frame)) {
+                    is FaceResult.Found -> CheckFrames.Seen.Face(FaceMath.bestScore(r.embedding, enrolled))
+                    is FaceResult.NoFace -> CheckFrames.Seen.NoFace(r.reason)
                 }
-                t > lookUntil.get() -> result.complete(best.get()?.first ?: r)
-                else -> lastNoFace.set(r as FaceResult.NoFace)
+            } catch (e: Throwable) {
+                // Also an Error such as running out of memory: the guard goes on, and says that the check failed.
+                CheckFrames.Seen.Failed(failureText(e))
             }
+            if (frames.saw(t, seen)) seenEnough.complete(Unit)
         }
 
         var undisturbed = true
-        val outcome = try {
+        val looked = try {
             val provider = FrameSource.provider(this)
             // This runs on the main thread, like the app's screens, and nothing suspends between
             // getting the turn and the bind. So a camera screen can't open in between and lose its
             // camera. If one opens later, the check ends at once and lets go of the camera.
-            val turn = handover.beginCheck { result.complete(null) } ?: return Outcome.Interrupted
+            val turn = handover.beginCheck { seenEnough.complete(Unit) } ?: return Looked.INTERRUPTED
             try {
                 FrameSource.bind(provider, this, analysis)
-                val r = withTimeoutOrNull(WARMUP_MS + LOOK_MS + SETTLE_MS + LOOK_AFTER_SETTLE_MS + 1500) { result.await() }
-                    ?: best.get()?.first ?: lastNoFace.get()
-                when (r) {
-                    is FaceResult.Found -> {
-                        val score = best.get()?.second
-                            ?: withContext(Dispatchers.Default) { FaceMath.bestScore(r.embedding, enrolled) }
-                        if (score >= thresholdFor(light.get())) Outcome.Match(score) else Outcome.Mismatch(score)
-                    }
-                    is FaceResult.NoFace -> Outcome.NoFace(r.reason)
-                    null -> Outcome.Skipped(if (frames.get() == 0) "camera busy or unavailable" else "timeout")
-                }
+                withTimeoutOrNull(CheckFrames.GIVE_UP_MS) { seenEnough.await() }
+                frames.result()
             } finally {
                 if (provider.isBound(analysis)) provider.unbind(analysis)
                 undisturbed = handover.endCheck(turn)
             }
         } catch (e: Exception) {
-            Outcome.Skipped("camera error: ${e.javaClass.simpleName}")
+            Looked.cameraError(e)
         }
-        result.complete(null)
+        seenEnough.complete(Unit)
         analysis.clearAnalyzer()
-        if (!undisturbed) return Outcome.Interrupted
+        if (!undisturbed) return Looked.INTERRUPTED
         val ms = SystemClock.elapsedRealtime() - start
         Stats.update { it.copy(checks = it.checks + 1, cameraMs = it.cameraMs + ms) }
-        lastLight = light.get()
-        return outcome
+        return looked
     }
 
     companion object {
         /** Shared so the UI can nudge the running service when settings change. */
         private val wake = Channel<String>(Channel.CONFLATED)
         private const val EVENT_SETTINGS = "settings"
-        private const val EVENT_APP_CAMERA = "app camera" // wakes the loop, but is no reason to check sooner
-        private const val RESUME_CHECK_MS = 3000L
-        private const val POLL_MS = 5000L
-        private const val UNLOCK_GRACE_MS = 10_000L
-        private const val LIGHT_NORMAL = 50f // brightness considered normal light
-        private const val LIGHT_DARK = 25f // brightness considered dark
-        private const val DARK_LUX = 3f // ambient light below this: too dark to bother with the camera
-        private const val DIM_CUTOFF = 25f // below this light level, the dim-light strictness applies
-        private const val LIGHT_LOW = 40f // below this, "no face" isn't counted toward the no-face lock
-        private const val LIGHT_DROP_RATIO = 2.5f // must be at least this many times darker
+        // These two wake the loop, but are no reason to check sooner.
+        private const val EVENT_APP_CAMERA = "app camera"
+        private const val EVENT_LOCKED = "locked by the app"
         private const val CHECK_TIMEOUT_MS = 15000L
 
         /** Tell a running service that settings (like trusted Wi-Fi) changed. */
         fun settingsChanged() {
             wake.trySend(EVENT_SETTINGS)
+        }
+
+        /** Set by the running service. Main thread only. */
+        private var onAppLock: (() -> Unit)? = null
+
+        /**
+         * Called by [LockAdmin], on the main thread, each time the app has locked the phone:
+         * after a check, for lost earphones, when the app is opened, or when someone tries to
+         * take its lock permission away.
+         */
+        fun appLockedPhone() {
+            onAppLock?.invoke()
         }
 
         private const val PAUSE_APP_CAMERA = "the app is using the camera"
@@ -421,12 +424,6 @@ class GuardService : LifecycleService() {
 
         /** Called by the app, on the main thread, when one of its camera screens opens or the last one closes. */
         fun setAppHasCamera(on: Boolean) = handover.setAppHasCamera(on)
-
-        private const val WARMUP_MS = 300L // let auto-exposure settle
-        private const val LOOK_MS = 1500L
-        private const val SETTLE_MS = 700L // after raising exposure in dim light
-        private const val LOOK_AFTER_SETTLE_MS = 1000L
-        private const val MAX_FACE_FRAMES = 3 // frames with a face to score before deciding "not you"
 
         /** Call only while the app is on screen. */
         fun start(context: Context) {

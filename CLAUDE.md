@@ -8,7 +8,10 @@ app has no internet permission.
 
 - `app/src/main/java/io/github/adagioburner/facesecurity/` is the app: Kotlin, Jetpack Compose,
   CameraX, ML Kit face detection and a MobileFaceNet TFLite model.
-  - `GuardService.kt`: the foreground service with the check loop and the rules for locking.
+  - `GuardService.kt`: the foreground service with the check loop.
+  - `GuardPolicy.kt`: the rules for locking, as plain Kotlin: what a check's result means for the
+    counts, the next check and the lock. `UnlockTracker.kt` tells a real unlock from a screen that
+    only went off and on.
   - `FaceEngine.kt`: finds, aligns and embeds a face. `FaceMath.kt` holds its arithmetic.
   - `FaceStore.kt`: the registered face samples on disk.
   - `MainActivity.kt` and `CameraScreen.kt`: the screens. `AppScreens.kt` decides which one shows.

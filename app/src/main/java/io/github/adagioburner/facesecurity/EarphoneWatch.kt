@@ -8,10 +8,17 @@ import android.os.Handler
 import android.os.Looper
 
 /**
- * Calls [onLost] when Bluetooth earphones disconnect. Uses the audio device list, which needs
- * no permission (unlike Bluetooth broadcasts, which need "Nearby devices" on Android 12+).
+ * Calls [onLost] when Bluetooth earphones disconnect, with the address and the name of each pair
+ * that went and the time they went. Uses the audio device list, which needs no permission (unlike
+ * Bluetooth broadcasts, which need "Nearby devices" on Android 12+).
+ *
+ * @param now the clock that the time is read from. It must be the one the caller compares it with.
  */
-class EarphoneWatch(context: Context, private val onLost: (name: String) -> Unit) {
+class EarphoneWatch(
+    context: Context,
+    private val now: () -> Long,
+    private val onLost: (lost: Map<String, String>, lostAtMs: Long) -> Unit,
+) {
     private val audio = context.getSystemService(AudioManager::class.java)
     private val main = Handler(Looper.getMainLooper())
 
@@ -19,19 +26,25 @@ class EarphoneWatch(context: Context, private val onLost: (name: String) -> Unit
         override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) {
             val gone = removed.filter { it.isBluetoothOutput() }
             if (gone.isEmpty()) return
+            val goneAt = now()
             // A headset briefly switches profiles (e.g. music to call audio). Only count it as
             // lost if the same headset is still missing a moment later.
             main.postDelayed({
-                val stillThere = audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-                    .filter { it.isBluetoothOutput() }
-                    .map { it.address }
-                    .toSet()
-                gone.firstOrNull { it.address !in stillThere }?.let { onLost(it.productName?.toString() ?: "earphones") }
+                val stillThere = connectedAddresses()
+                val lost = gone.filter { it.address !in stillThere }
+                if (lost.isNotEmpty()) onLost(lost.associate { it.address to (it.productName?.toString() ?: "earphones") }, goneAt)
             }, CONFIRM_MS)
         }
     }
 
     fun start() = audio.registerAudioDeviceCallback(callback, main)
+
+    /** The addresses of the Bluetooth earphones connected now, as [onLost] reports them. */
+    fun connectedAddresses(): Set<String> =
+        audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            .filter { it.isBluetoothOutput() }
+            .map { it.address }
+            .toSet()
 
     fun stop() {
         audio.unregisterAudioDeviceCallback(callback)

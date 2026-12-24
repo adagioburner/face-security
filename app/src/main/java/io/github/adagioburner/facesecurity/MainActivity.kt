@@ -7,6 +7,8 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.app.KeyguardManager
+import android.app.admin.DevicePolicyManager
+import android.content.ActivityNotFoundException
 import android.os.Bundle
 import android.os.SystemClock
 import androidx.lifecycle.Lifecycle
@@ -63,6 +65,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Notifications.createChannels(this)
+        FaceStore.deleteOldFormats(this)
         setContent {
             MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
                 Surface(Modifier.fillMaxSize()) {
@@ -91,12 +94,13 @@ class MainActivity : ComponentActivity() {
      * With protection on, opening the app locks the phone first, so whoever has it must unlock
      * it (PIN, password, or your usual unlock) before they can change settings or turn it off.
      * Once unlocked, the app stays open; after leaving it for more than [GRACE_MS] it locks again.
+     * Not on a phone without a lock of its own, where that would stop nobody.
      *
      * It locks at most once per opening: after a lock it only waits for the phone to be unlocked,
      * so it can never lock again right after you enter your code.
      */
     private fun checkGate() {
-        val protectedNow = Prefs(this).armed && LockAdmin.isEnabled(this)
+        val protectedNow = Setup.guardsItsSettings(Prefs(this).armed, LockAdmin.isEnabled(this), LockAdmin.phoneHasLock(this))
         val km = getSystemService(KeyguardManager::class.java)
         val now = SystemClock.elapsedRealtime()
         val lockPending = lockRequestedAt != 0L && now - lockRequestedAt < LOCK_VALID_MS
@@ -150,12 +154,19 @@ class MainActivity : ComponentActivity() {
         fun hasNotifications(c: Context) = Build.VERSION.SDK_INT < 33 ||
             ContextCompat.checkSelfPermission(c, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
-        fun isReady(c: Context) =
-            hasCamera(c) && FaceStore(c).hasFace() && LockAdmin.isEnabled(c)
+        /** What protection needs, as it stands now. */
+        internal fun setup(c: Context) = Setup(
+            camera = hasCamera(c),
+            face = FaceStore(c).hasFace(),
+            lockPermission = LockAdmin.isEnabled(c),
+            phoneLock = LockAdmin.phoneHasLock(c),
+        )
+
+        fun isReady(c: Context) = setup(c).ready
 
         /** Starts protection if it is switched on, set up and not running yet. Call while the app is on screen. */
         fun startGuardIfNeeded(c: Context) {
-            if (Prefs(c).armed && isReady(c) && !Stats.state.value.running) GuardService.start(c)
+            if (setup(c).startsGuard(Prefs(c).armed, Stats.state.value.running)) GuardService.start(c)
         }
     }
 }
@@ -173,6 +184,7 @@ private fun App(resumeTick: Int) {
     val context = LocalContext.current
     val screens = MainActivity.screens
     var tick by remember { mutableIntStateOf(0) }
+    var switched by remember { mutableIntStateOf(0) }
 
     when (val screen = screens.screen) {
         Screen.Enroll, Screen.AddAngle -> {
@@ -202,10 +214,15 @@ private fun App(resumeTick: Int) {
         Screen.Home -> {
             // Read both ticks so state is re-read after resume or enrollment.
             val key = resumeTick + tick
-            val ready = remember(key) { MainActivity.isReady(context) }
+            // Also when the guard starts or stops, and when the switch is tapped: what was read
+            // when the app came to the front may be out of date, and the guard stops by itself
+            // when the phone loses its lock.
+            val running = Stats.state.collectAsState().value.running
+            val ready = remember(key, running, switched) { MainActivity.isReady(context) }
             if (!ready) SetupScreen(key, onEnroll = { screens.open(Screen.Enroll) })
             else HomeScreen(
                 key,
+                onSwitched = { switched++ },
                 onEnroll = { screens.open(Screen.Enroll) },
                 onAddAngle = { screens.open(Screen.AddAngle) },
                 onTest = { screens.open(Screen.Test) },
@@ -246,8 +263,12 @@ private fun SetupScreen(key: Int, onEnroll: () -> Unit) {
     var permTick by remember { mutableIntStateOf(0) }
     val camera = remember(key, permTick) { MainActivity.hasCamera(context) }
     val notifications = remember(key, permTick) { MainActivity.hasNotifications(context) }
-    val face = remember(key) { FaceStore(context).hasFace() }
+    val stored = remember(key) { FaceStore(context).read() }
+    val face = stored is StoredFace.Samples
+    var armed by remember(key) { mutableStateOf(Prefs(context).armed) }
+    val faceNote = remember(key, armed) { stored.setupNote(armed) }
     val admin = remember(key) { LockAdmin.isEnabled(context) }
+    val phoneLock = remember(key) { LockAdmin.phoneHasLock(context) }
     val askPermissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         permTick++
     }
@@ -272,7 +293,8 @@ private fun SetupScreen(key: Int, onEnroll: () -> Unit) {
         Step(
             2, "Register your face", face,
             "Android doesn't let apps use the face you set up for unlocking, so this app keeps its own copy: " +
-                "a set of numbers describing your face, not a photo, stored only in this app.",
+                "a set of numbers describing your face, not a photo, stored only in this app." +
+                (faceNote?.let { "\n\n$it" } ?: ""),
             if (camera) "Register my face" else null,
             onEnroll,
         )
@@ -294,11 +316,41 @@ private fun SetupScreen(key: Int, onEnroll: () -> Unit) {
                 )
             }) { Text("Open App info") }
         }
+        Step(4, "Give the phone a screen lock", phoneLock, Setup.phoneLockStep(phoneLock), "Set a screen lock") {
+            openScreenLockSettings(context)
+        }
+        if (armed) {
+            // This screen shows instead of the main one, so the switch has to be in reach here too.
+            Text("Protection is switched on, but it cannot work until every step above is done.")
+            OutlinedButton(onClick = {
+                Prefs(context).armed = false
+                armed = false
+                GuardService.stop(context)
+                Notifications.cancel(context, Notifications.ID_REARM)
+            }) { Text("Switch protection off") }
+        }
+    }
+}
+
+/** Opens Android's page for choosing the phone's lock, or the nearest page this phone has. */
+private fun openScreenLockSettings(context: Context) {
+    val pages = listOf(DevicePolicyManager.ACTION_SET_NEW_PASSWORD, Settings.ACTION_SECURITY_SETTINGS, Settings.ACTION_SETTINGS)
+    for (page in pages) {
+        // Not every phone has every page, or lets an app open it: try the next.
+        val opened = try {
+            context.startActivity(Intent(page))
+            true
+        } catch (e: ActivityNotFoundException) {
+            false
+        } catch (e: SecurityException) {
+            false
+        }
+        if (opened) return
     }
 }
 
 @Composable
-private fun HomeScreen(key: Int, onEnroll: () -> Unit, onAddAngle: () -> Unit, onTest: () -> Unit) {
+private fun HomeScreen(key: Int, onSwitched: () -> Unit, onEnroll: () -> Unit, onAddAngle: () -> Unit, onTest: () -> Unit) {
     val context = LocalContext.current
     val prefs = remember { Prefs(context) }
     val stats by Stats.state.collectAsState()
@@ -316,19 +368,14 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onAddAngle: () -> Unit, o
             Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("Protection", style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        when {
-                            stats.running && stats.phase.isNotEmpty() -> "On: ${stats.phase}"
-                            stats.running -> "On"
-                            armed -> "Starting…"
-                            else -> "Off"
-                        }
-                    )
+                    Text(Stats.protectionLine(stats, armed))
                 }
                 Switch(checked = armed, onCheckedChange = {
                     armed = it
                     prefs.armed = it
-                    if (it) GuardService.start(context) else GuardService.stop(context)
+                    // What this screen read when it opened may be out of date, so look again before starting.
+                    if (!it) GuardService.stop(context) else if (MainActivity.isReady(context)) GuardService.start(context)
+                    onSwitched()
                 })
             }
         }
@@ -368,7 +415,7 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onAddAngle: () -> Unit, o
             "Match strictness in dim light", "%.2f".format(dimThreshold), dimThreshold, 0.15f..0.75f, steps = 11,
         ) { dimThreshold = (it * 20).roundToInt() / 20f; prefs.dimThreshold = dimThreshold }
         Text(
-            "Used when the picture is very dim (light below 25 in the log, marked \"dim\"). Grainy pictures score lower " +
+            "Used for a face in a very dim picture (light below 25). The log marks such a face \"dim\". Grainy pictures score lower " +
                 "even for you, so set this a bit below your dim-light scores. It's never stricter than the normal setting.",
             style = MaterialTheme.typography.bodySmall,
         )
@@ -392,7 +439,8 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onAddAngle: () -> Unit, o
             Column(Modifier.weight(1f)) {
                 Text("Lock when earphones disconnect", style = MaterialTheme.typography.titleSmall)
                 Text(
-                    "If Bluetooth earphones drop while the phone is unlocked, for example because someone walked off with it, lock right away. " +
+                    "If Bluetooth earphones drop while the phone is unlocked, for example because someone walked off with it, lock right away " +
+                        "(or 10 seconds after your last unlock, if that is later). " +
                         "Switching them off yourself will lock too, except on trusted Wi-Fi.",
                     style = MaterialTheme.typography.bodySmall,
                 )
@@ -406,7 +454,8 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onAddAngle: () -> Unit, o
                 Text("Save battery in the dark", style = MaterialTheme.typography.titleSmall)
                 Text(
                     "When the light sensor says it's very dark (under 3 lux, like a dark bedroom), skip the camera; " +
-                        "it couldn't recognize a face anyway. A sudden drop from normal light into darkness is still checked.",
+                        "it couldn't recognize a face anyway. The camera is still used for the first check after an unlock " +
+                        "and after a check in normal light, so a sudden drop into darkness is seen.",
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
@@ -447,7 +496,7 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onAddAngle: () -> Unit, o
         Text("Activity", style = MaterialTheme.typography.titleMedium)
         Text(
             "Checks: ${stats.checks}   You: ${stats.matches}   Not you: ${stats.misses}   No face: ${stats.noFace}\n" +
-                "Skipped: ${stats.skipped}   Locks: ${stats.locks}\n" +
+                "Skipped: ${stats.skipped}   Failed: ${stats.failed}   Locks: ${stats.locks}\n" +
                 "Camera on: %.1f s total, %.2f s per check".format(
                     stats.cameraMs / 1000.0, if (stats.checks > 0) stats.cameraMs / 1000.0 / stats.checks else 0.0,
                 ) + (stats.lastScore?.let { "\nLast score: %.2f".format(it) } ?: ""),
@@ -456,7 +505,7 @@ private fun HomeScreen(key: Int, onEnroll: () -> Unit, onAddAngle: () -> Unit, o
         OutlinedButton(onClick = { Stats.reset() }) { Text("Reset counters") }
         Text(
             stats.log.joinToString("\n").ifEmpty {
-                if (stats.running) "No checks yet. The first one happens $interval s after you unlock or turn protection on."
+                if (stats.running) "No checks yet. The first one comes at most $interval s after you unlock or turn protection on."
                 else "No activity yet. Turn Protection on to start checks."
             },
             fontFamily = FontFamily.Monospace,

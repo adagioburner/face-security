@@ -14,6 +14,7 @@ object Notifications {
     const val ID_SERVICE = 1
     const val ID_REARM = 2
     const val ID_PROBLEM = 3
+    const val ID_CHECKS = 4
 
     fun createChannels(context: Context) {
         val nm = context.getSystemService(NotificationManager::class.java)
@@ -47,9 +48,14 @@ object Notifications {
             .setPriority(NotificationCompat.PRIORITY_MIN)
             .build()
 
-    fun rearm(context: Context) = post(context, ID_REARM, "Face Security is off", "Tap to turn protection back on.", rearm = true)
+    /** Protection is switched on and not running. Says what it takes to turn it back on: a tap, or first a lock on the phone. */
+    fun rearm(context: Context) =
+        post(context, ID_REARM, "Face Security is off", GuardPolicy.offNotice(LockAdmin.phoneHasLock(context)), rearm = true)
 
     fun problem(context: Context, text: String) = post(context, ID_PROBLEM, "Face Security can't lock", text, rearm = false)
+
+    /** Checks keep failing. Taken away again with [cancel] when one works. */
+    fun checksFail(context: Context, text: String) = post(context, ID_CHECKS, "Face Security can't check", text, rearm = false)
 
     private fun post(context: Context, id: Int, title: String, text: String, rearm: Boolean) {
         createChannels(context)
@@ -61,6 +67,8 @@ object Notifications {
                 .setSmallIcon(android.R.drawable.ic_lock_lock)
                 .setContentTitle(title)
                 .setContentText(text)
+                // The whole text when the notification is opened out, not only its first line.
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
                 .setContentIntent(openApp(context, rearm))
                 .setAutoCancel(true)
                 .build()
