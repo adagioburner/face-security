@@ -83,6 +83,17 @@ won't expect.
   permission is removed either. It shows its setup screen, which has a button to switch
   protection off. To remove the app from there, switch protection off, then deactivate Face
   Security in Settings → Device admin apps.
+- **The log:** under Activity the app lists what it did: each check with its result, each
+  lock, and when protection started or stopped. The lines are also written to two small
+  files in the app's private storage, next to your registered face, so that they are still
+  there after the app was restarted, stopped by Android or updated. "The app started" marks
+  such a new start: the lines under it are from before. Each file takes 64 KB, about 1,300
+  of the commonest line, and when the first is full the older one is dropped. The screen
+  shows the newest 50. A line says the time, and lines of earlier days have the day above
+  them. If lines cannot be written, for example because the phone is full, a note above the
+  list says so for as long as that lasts, and they are in the list until the app restarts.
+  "Reset counters" deletes the log too. The log never leaves the phone: the app has no
+  internet permission, and the files are in the folder that Android leaves out of backups.
 
 ## Defaults
 
@@ -96,6 +107,14 @@ won't expect.
 Use **Test recognition** in the app to see your own scores, then set strictness a bit below them.
 It holds each picture to the strictness a check would hold it to, and shows the light and that
 strictness. It shows single pictures, so it can still differ from a check, which takes up to three.
+Under the verdict it says what the face detector made of the picture: how far it finds the
+face turned and tilted, how wide, and whether it found the eyes, the nose and the corners of
+the mouth, by which a face is laid out for comparing. An eye or a mouth corner is called left
+or right as the detector calls it, which by Google's reference is the person's own left and
+right. The line also says on which side of the detector's picture the left eye is. That
+picture is not the preview, which is mirrored. The same goes into the activity log every few
+seconds, and leaving the screen adds a count of the faces that were compared without all of
+those points.
 
 ## Limits you should know about
 

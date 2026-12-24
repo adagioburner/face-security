@@ -20,9 +20,67 @@ import java.nio.channels.FileChannel
 import kotlin.math.abs
 
 sealed interface FaceResult {
+    /** What the detector said about the face, when it found one. For the Test screen: checks do not look at it. */
+    val readout: FaceReadout?
+
     /** No face, or a face too small or turned too far to judge. Does not count as a miss. */
-    data class NoFace(val reason: String) : FaceResult
-    data class Found(val embedding: FloatArray) : FaceResult
+    data class NoFace(val reason: String, override val readout: FaceReadout? = null) : FaceResult
+    data class Found(val embedding: FloatArray, override val readout: FaceReadout? = null) : FaceResult
+}
+
+/**
+ * What the detector said about the face it found, for the Test screen. It changes nothing about
+ * how a face is judged. Plain Kotlin.
+ *
+ * The angles are in degrees, with the detector's own signs: [yaw] to the side, [pitch] up or
+ * down, [roll] towards a shoulder. "The picture" is the one the detector was given, not the
+ * preview on the screen, which is mirrored.
+ *
+ * @param widthPx how wide the detector finds the face, in pixels of that picture.
+ * @param missing those of the five points that lay a face onto the model's layout which the
+ * detector did not find, by the detector's names for them, as in [POINTS].
+ * @param leftEyeOnLeft whether the eye the detector calls the left one is on the left of the
+ * picture. Null when it did not find both eyes.
+ * @param byBox whether the engine cuts this face out by its bounding box, for want of the five
+ * points. The engine says so itself, from the value that decides it.
+ */
+data class FaceReadout(
+    val yaw: Float,
+    val pitch: Float,
+    val roll: Float,
+    val widthPx: Int,
+    val missing: List<String>,
+    val leftEyeOnLeft: Boolean?,
+    val byBox: Boolean,
+) {
+    companion object {
+        /** The five points: the detector's number for each, and its name for it. */
+        val POINTS = listOf(
+            FaceLandmark.LEFT_EYE to "left eye",
+            FaceLandmark.RIGHT_EYE to "right eye",
+            FaceLandmark.NOSE_BASE to "nose",
+            FaceLandmark.MOUTH_LEFT to "left mouth corner",
+            FaceLandmark.MOUTH_RIGHT to "right mouth corner",
+        )
+
+        /**
+         * The readout for a face. [x] gives, for the detector's number of a point, where that
+         * point is in the picture from left to right, or null if the detector did not find it.
+         */
+        fun of(yaw: Float, pitch: Float, roll: Float, widthPx: Int, byBox: Boolean, x: (Int) -> Float?): FaceReadout {
+            val leftEye = x(FaceLandmark.LEFT_EYE)
+            val rightEye = x(FaceLandmark.RIGHT_EYE)
+            return FaceReadout(
+                yaw = yaw,
+                pitch = pitch,
+                roll = roll,
+                widthPx = widthPx,
+                missing = POINTS.filter { x(it.first) == null }.map { it.second },
+                leftEyeOnLeft = if (leftEye != null && rightEye != null) leftEye < rightEye else null,
+                byBox = byBox,
+            )
+        }
+    }
 }
 
 /**
@@ -59,22 +117,31 @@ class FaceEngine(context: Context) : Closeable {
         val faces = Tasks.await(detector.process(InputImage.fromBitmap(frame, 0)))
         if (faces.isEmpty()) return FaceResult.NoFace("no face")
         val face = faces.maxBy { it.boundingBox.width() * it.boundingBox.height() }
-        if (face.boundingBox.width() < MIN_FACE_PX) return FaceResult.NoFace("face too small")
+        // The five points, or null when the detector did not find them all.
+        val points = landmarks(face)
+        val readout = FaceReadout.of(
+            yaw = face.headEulerAngleY,
+            pitch = face.headEulerAngleX,
+            roll = face.headEulerAngleZ,
+            widthPx = face.boundingBox.width(),
+            byBox = points == null,
+        ) { face.getLandmark(it)?.position?.x }
+        if (face.boundingBox.width() < MIN_FACE_PX) return FaceResult.NoFace("face too small", readout)
         if (abs(face.headEulerAngleY) > MAX_YAW || abs(face.headEulerAngleX) > MAX_PITCH) {
-            return FaceResult.NoFace("face turned away")
+            return FaceResult.NoFace("face turned away", readout)
         }
-        val aligned = align(frame, face)
+        val aligned = align(frame, face, points)
         val px = IntArray(SIZE * SIZE)
         aligned.getPixels(px, 0, SIZE, 0, 0, SIZE, SIZE)
-        if (FaceMath.meanLuma(px) < MIN_BRIGHTNESS) return FaceResult.NoFace(GuardPolicy.TOO_DARK)
-        return FaceResult.Found(embed(px))
+        if (FaceMath.meanLuma(px) < MIN_BRIGHTNESS) return FaceResult.NoFace(GuardPolicy.TOO_DARK, readout)
+        return FaceResult.Found(embed(px), readout)
     }
 
-    private fun align(frame: Bitmap, face: Face): Bitmap {
+    /** The face laid onto the model's layout by its five points [src], or cut out by its box when there are none. */
+    private fun align(frame: Bitmap, face: Face, src: FloatArray?): Bitmap {
         val out = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
         val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-        val src = landmarks(face)
         val m = if (src != null) {
             Matrix().apply { setValues(FaceMath.similarity(src, FaceMath.TEMPLATE)) }
         } else {
